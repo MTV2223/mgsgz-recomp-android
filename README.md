@@ -41,8 +41,8 @@ once. It is a fan project, not made or supported by Konami. Please do not ask fo
 1. Download `MGSGZ-Recomp-App-v0.14.apk` from the [releases](https://github.com/MTV2223/mgsgz-recomp-android/releases)
    and install it.
 2. Copy your ISO to the device. Open the app and tap **Choose your disc**.
-3. Tap **Build the game** and wait until it says **Play**. This happens once. It keeps all cores busy for some
-   minutes, longer than the other games of this collection, so the device gets warm.
+3. Tap **Build the game** and wait until it says **Play**. This happens once and takes roughly 5 to 10
+   minutes on a Snapdragon 8 Gen 2, longer on slower chips. All cores are busy, so the device gets warm.
 4. In the game, **Back** opens the quick menu, with the settings below and Quit.
 
 Keep the ISO on the device, the game reads its data from there.
