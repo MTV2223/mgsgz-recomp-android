@@ -1,0 +1,29 @@
+{
+  "$schema": "https://recompa.app/schema/recompa.json",
+  "format": 1,
+  "name": "MGS Ground Zeroes Recomp",
+  "game": "Metal Gear Solid V: Ground Zeroes",
+  "original_platform": "xbox360",
+  "type": "recomp",
+  "upstream": "https://github.com/MTV2223/mgsgz-recomp-android",
+  "description": "Native recompilation of Metal Gear Solid V: Ground Zeroes for Xbox 360. Builds the game once on the device from your own disc image. Early test version, 720p at 30 FPS on a Snapdragon 8 Gen 2, works with a gamepad or touch controls, with gyro aiming.",
+  "genres": [
+    "action",
+    "adventure"
+  ],
+  "dual_screen": false,
+  "asset_pattern": "^MGSGZ-Recomp-App-.*\\.apk$",
+  "assets": [
+    {
+      "id": "disc",
+      "label": "Metal Gear Solid V: Ground Zeroes (Xbox 360, ISO)",
+      "accepted": [],
+      "zip_ok": false,
+      "manual": true,
+      "delivery": {
+        "mode": "in_app_picker"
+      },
+      "instructions_md": "Open the app, tap **Choose your disc** and pick your own ISO of Metal Gear Solid V: Ground Zeroes for Xbox 360 (title 4B4E085C, version 0.0.0.15). Then tap **Build the game**. This happens once and needs at least 1.2 GB of free space while it runs."
+    }
+  ]
+}

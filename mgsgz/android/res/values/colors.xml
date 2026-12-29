@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="abyss">#0A0B0D</color>
+    <color name="hull">#14181C</color>
+    <color name="signal">#D8382E</color>
+</resources>

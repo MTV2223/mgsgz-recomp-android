@@ -1,0 +1,18 @@
+{
+  "id": "mgsgz", "title": "Ground Zeroes", "gyro": true, "frame_limit": true, "background": "terrain", "disc_number": 1,
+  "disc": "Supported: Metal Gear Solid V: Ground Zeroes for Xbox 360 (USA, Europe), title 4B4E085C, version 0.0.0.15.",
+  "trim": {"needed": ["default.xex", "texture.qar", "as"], "leave_out": ["$systemupdate"]},
+  "news": [
+    {"version": "0.14", "changes": [
+      "First public test version",
+      "Steady 30 FPS at 720p. Switch the limit off in the Back menu to let the game run as fast as it can",
+      "Gyro aiming, with sensitivity, in the Back menu. It works over the shoulder, in first person and with the binoculars",
+      "Touch controls: an Xbox gamepad on the screen, here and in the Back menu",
+      "Free up space: trims your disc image to what the game needs"
+    ]}
+  ],
+  "programs": [
+    {"name": "mgsgz", "file": "default.xex", "sha256": "623a7321afbb37461118f9693fa1456cdd17fcdf0a8f6313fd533dcf1e0cc983"}
+  ],
+  "colors": ["0A0B0D", "14181C", "232A31", "3D4852", "D8382E", "A9B4BC", "EEF2F4"]
+}
