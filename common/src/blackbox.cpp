@@ -130,14 +130,19 @@ void OnSignal(int signal, siginfo_t* info, void* context) {
   std::memset(event.frames, 0, sizeof(event.frames));
   event.sequence.store(number);  // enough to find the place even if the rest fails
 
+  // A write to a protected page of the game's memory is everyday work (the renderer protects what its
+  // draws read, about 90 such writes a frame in Ground Zeroes): the registers above will do for these.
+  const bool everyday = signal == SIGSEGV && info->si_code == SEGV_ACCERR &&
+                        event.address >= 0x100000000u && event.address < 0x300000000u;
   char path[48];
   std::snprintf(path, sizeof(path), "/proc/self/task/%d/comm", event.thread);
-  if (const int file = open(path, O_RDONLY | O_CLOEXEC); file >= 0) {
+  if (everyday) {
+  } else if (const int file = open(path, O_RDONLY | O_CLOEXEC); file >= 0) {
     (void)!read(file, event.name, sizeof(event.name) - 1);
     close(file);
   }
   uint64_t frame = event.fp;
-  for (uint32_t i = 0; i < kFrames && frame; ++i) {
+  for (uint32_t i = 0; i < kFrames && frame && !everyday; ++i) {
     uint64_t pair[2];
     if (!SafeRead(frame, pair, sizeof(pair))) {
       break;
@@ -370,7 +375,7 @@ void StartWatcher(const std::string& maps_copy) {
 
 }  // namespace
 
-void Install(const std::filesystem::path& folder) {
+void Install(const std::filesystem::path& folder, bool watch) {
   std::error_code ignored;
   std::filesystem::create_directories(folder, ignored);
   std::vector<std::filesystem::path> old;
@@ -418,7 +423,11 @@ void Install(const std::filesystem::path& folder) {
       Note(note);
     }
   }
-  StartWatcher(path.string() + ".maps");
+  // The watcher stops a thread at each of its signals until it has looked at it: 250 us for every
+  // protected page written, 20 ms of each frame in Ground Zeroes on the Retroid Pocket 6. Only on request.
+  if (watch) {
+    StartWatcher(path.string() + ".maps");
+  }
 }
 
 void Refresh() {

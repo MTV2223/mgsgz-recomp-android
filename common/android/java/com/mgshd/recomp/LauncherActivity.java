@@ -7,18 +7,22 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.UriPermission;
 import android.database.Cursor;
+import android.graphics.Bitmap;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
+import android.text.InputFilter;
 import android.text.SpannableStringBuilder;
 import android.text.style.BulletSpan;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.StyleSpan;
+import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.EditText;
 import android.widget.Toast;
 
 import java.io.FileInputStream;
@@ -32,7 +36,12 @@ public class LauncherActivity extends Activity {
   private LauncherView view;
   /** Whether the question about the full disc image is on the screen. */
   private boolean asking;
-  private LauncherView.Row disc, trim, touch, driver, fast, fps, record;
+  private LauncherView.Row fox, disc, trim, touch, driver, fast, fps, record, rate, picture, online, server, player, logos, icon, lobby;
+  /** The game's own picture if there is one, and when its file was made. */
+  private Bitmap art;
+  private long artDate;
+  /** What the messages on the screen were made from. */
+  private String live = "";
 
   @Override
   protected void onCreate(Bundle state) {
@@ -48,8 +57,27 @@ public class LauncherActivity extends Activity {
       TouchChoice.next(this);
       refresh();
     });
+    if (Game.of(this).online) {
+      online = view.addRow("Online play", this::chooseOnline);
+      server = view.addRow("Send room code", this::sendCode);
+      lobby = view.addRow("Public lobby", this::checkServer);
+      player = view.addRow("Online name", () -> chooseName("Save", null, false));
+    }
+    if (Game.of(this).halfRate) {
+      rate = view.addRow("Frame rate", () -> toggle(Options.HALF_RATE, Options.halfRate(this)));
+    }
+    if (!Game.of(this).pictures.isEmpty()) {
+      picture = view.addRow("Resolution", this::choosePicture);
+    }
+    if (Game.of(this).logos) {
+      logos = view.addRow("Skip intro logos", () -> toggle(Options.SKIP_LOGOS, Options.skipLogos(this)));
+    }
+    if (Game.of(this).art != null) {
+      icon = view.addRow("Home screen icon", this::addIcon);
+    }
     driver = view.addRow("Graphics driver", this::chooseDriver);
     fps = view.addRow("Frame rate counter", () -> toggle(Options.FPS, Options.fps(this)));
+    fox = view.addRow("Renderer", () -> toggle(Options.FOX, Options.fox(this)));
     fast = view.addRow("Fast graphics", () -> toggle(Options.FAST, Options.fastGraphics(this)));
     record = view.addRow("Test log", () -> {
       Options.of(this).edit()
@@ -69,6 +97,58 @@ public class LauncherActivity extends Activity {
     setContentView(view);
     view.play.requestFocus();
     refresh();
+  }
+
+  /** Looks for the game's own picture: on the disc, or what the title screen left. */
+  private void findArt() {
+    Game game = Game.of(this);
+    if (game.art == null) {
+      return;
+    }
+    new Thread(() -> {
+      Art.fromDisc(this);
+      long date = Art.file(this).lastModified();
+      if (date == artDate) {
+        return;
+      }
+      Bitmap found = Art.load(this);
+      runOnUiThread(() -> {
+        if (!isFinishing() && !isDestroyed()) {
+          art = found;
+          artDate = date;
+          view.setPicture(found, Art.of(this));
+          IconWidget.update(this);
+          refresh();
+          offerIcon();
+        }
+      });
+    }, "Art").start();
+  }
+
+  /** Once, when there is a picture. Android does not let an app change its own icon to one. */
+  private void offerIcon() {
+    if (art == null || Options.of(this).getBoolean(Options.ICON_OFFERED, false) || BuildService.STATE.building
+        || !Art.canAddIcon(this)) {
+      return;
+    }
+    Options.of(this).edit().putBoolean(Options.ICON_OFFERED, true).commit();
+    new AlertDialog.Builder(this).setTitle("Icon with the game's art")
+        .setMessage("Put an icon with this picture on your home screen? You can do it later too, at Home screen"
+            + " icon.\n\nIf you do not want the old icon there any more, hold it and choose Remove. Do not choose"
+            + " Uninstall, which deletes the game and its saves.")
+        .setPositiveButton("Add the icon", (dialog, which) -> addIcon())
+        .setNegativeButton("Not now", null).show();
+  }
+
+  private void addIcon() {
+    Game game = Game.of(this);
+    if (art == null) {
+      toast(game.art.disc.isEmpty()
+          ? "The app takes the picture from the title screen. Play until you see it once."
+          : "Choose your disc first. The picture is on it.");
+    } else if (!Art.addIcon(this, art)) {
+      toast("This device's home screen does not take icons from apps.");
+    }
   }
 
   /** What each version changed, as one text. */
@@ -113,7 +193,11 @@ public class LauncherActivity extends Activity {
           .setPositiveButton("Keep building", null)
           .setNegativeButton("Stop", (d, which) -> BuildService.cancel()).show();
     } else if (BuildService.isReady(this)) {
-      startActivity(new Intent(this, GameActivity.class));
+      if (Game.of(this).online && Options.player(this).isEmpty() && !Options.of(this).contains(Options.ONLINE)) {
+        chooseName("Play", () -> startActivity(new Intent(this, GameActivity.class)), true);
+      } else {
+        startActivity(new Intent(this, GameActivity.class));
+      }
     } else if (!BuildService.isUpdate(this)
         && Options.of(this).getString(Options.DISC, "").isEmpty()) {
       pick(PICK_DISC, "*/*");
@@ -136,6 +220,47 @@ public class LauncherActivity extends Activity {
       startForegroundService(new Intent(this, BuildService.class));
     }
     refresh();
+    findArt();
+    checkServer();
+    showLive();
+    new Thread(() -> {
+      if (Live.load(this)) {
+        runOnUiThread(() -> {
+          if (!isFinishing() && !isDestroyed()) {
+            showLive();
+          }
+        });
+      }
+    }, "Live").start();
+  }
+
+  /** A newer version and the messages of today. */
+  private void showLive() {
+    String newest = Options.of(this).getString(Options.NEWEST, ""), own = Logs.version(this);
+    String today = new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.ROOT).format(new java.util.Date());
+    String file = Options.of(this).getString(Options.MESSAGES, "");
+    String shown = newest + "\n" + own + "\n" + today + "\n" + file;
+    if (shown.equals(live)) {
+      return;  // so that the controller's focus stays where it is
+    }
+    live = shown;
+    view.clearLive();
+    if (Live.isNewer(newest, own)) {
+      view.addLive("Version " + newest + " is out", "You have " + own + ". Press here to get it. Install it over"
+          + " this one, your saves stay.", () -> open(Game.of(this).page() + "/releases/latest"));
+    }
+    for (Live.Message message : Live.messages(file, today, Game.of(this).id)) {
+      view.addLive(message.title, message.text, () -> {
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+            .setTitle(message.title.isEmpty() ? "Message" : message.title)
+            .setMessage(message.link.isEmpty() ? message.text : message.text + "\n\n" + message.link)
+            .setNegativeButton("Close", null);
+        if (!message.link.isEmpty()) {
+          dialog.setPositiveButton("Open the link", (d, which) -> open(message.link));
+        }
+        dialog.show();
+      });
+    }
   }
 
   @Override
@@ -302,11 +427,198 @@ public class LauncherActivity extends Activity {
     touch.set(TouchChoice.name(this));
     Drivers.Driver chosen = Drivers.selected(this);
     driver.set(chosen == null ? "This device's own" : label(chosen));
+    fox.set(Options.fox(this) ? "Fox-Vulkan, fast" : "Emulated GPU, slow");
     fast.set(Options.fastGraphics(this) ? "On" : "Off, for troubleshooting");
     fps.set(Options.fps(this) ? "On" : "Off");
+    if (logos != null) logos.set(Options.skipLogos(this) ? "On" : "Off");
+    if (icon != null) {
+      icon.set(art != null ? "Add with the game's art"
+          : Game.of(this).art.disc.isEmpty() ? "After the first title screen" : "Choose your disc first");
+    }
+    if (rate != null) {
+      rate.set(Options.halfRate(this) ? "30 FPS, saves power" : "60 FPS");
+    }
+    if (online != null) {
+      String room = Options.room(this);
+      boolean open = room.equals(Rooms.PUBLIC);
+      online.set(!Options.online(this) ? "Off" : room.isEmpty() ? "Same Wi-Fi" : open ? "Public" : "Room " + room);
+      server.view.setVisibility(Options.online(this) && !room.isEmpty() && !open ? View.VISIBLE : View.GONE);
+      server.set(serverState);
+      lobby.view.setVisibility(Options.online(this) && open ? View.VISIBLE : View.GONE);
+      lobby.set(serverState);
+      player.set(Options.player(this).isEmpty() ? "Choose a name" : Options.player(this));
+    }
+    if (picture != null) {
+      picture.set(Options.picture(this).name);
+    }
     record.set(Options.RECORD_NAMES[Options.record(this)]);
     refreshPlay(uri.isEmpty());
     finishTrim();
+  }
+
+  /** Off, the local network, or a room over the internet. Before the first time it asks for a name. */
+  private void chooseOnline() {
+    if (Options.player(this).isEmpty()) {
+      chooseName("Next", this::chooseOnline, false);
+      return;
+    }
+    String[] names = {"Off", "Same Wi-Fi", "Public, play with anyone", "Private, with a room code"};
+    int now = !Options.online(this) ? 0 : Options.room(this).isEmpty() ? 1
+        : Options.room(this).equals(Rooms.PUBLIC) ? 2 : 3;
+    new AlertDialog.Builder(this).setTitle("Online play")
+        .setSingleChoiceItems(names, now, (dialog, which) -> {
+          dialog.dismiss();
+          if (which == 3) {
+            chooseRoom();
+            return;
+          }
+          Options.of(this).edit().putBoolean(Options.ONLINE, which != 0).putBoolean(Options.IN_PUBLIC, which == 2)
+              .putBoolean(Options.IN_ROOM, false).commit();
+          refresh();
+          if (which == 1 && now != 1) {
+            explain("Everyone has to be on the same Wi-Fi and choose Same Wi-Fi here.");
+          } else if (which == 2) {
+            checkServer();
+            if (now != 2) {
+              explain("Everyone who chooses Public can find your matches and see your online name, so do not use"
+                  + " your real one. To play only with friends, use a private room.");
+            }
+          }
+        })
+        .setNegativeButton("Cancel", null).show();
+  }
+
+  private void explain(String where) {
+    new AlertDialog.Builder(this).setTitle("How to play together")
+        .setMessage(where + "\n\nIn the game, go to Mother Base and choose Versus Ops. One of you hosts a"
+            + " game, the others find it with Host Search. Everyone needs the same version of the app.")
+        .setPositiveButton("OK", null).show();
+  }
+
+  /** Makes a room or takes the code of one. */
+  private void chooseRoom() {
+    String last = Options.of(this).getString(Options.ROOM, "");
+    EditText code = new EditText(this);
+    code.setSingleLine();
+    code.setHint("Code from a friend, such as " + Rooms.newCode());
+    code.setText(last);
+    code.setSelection(code.length());
+    code.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+        | android.text.InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+        | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+    new AlertDialog.Builder(this).setTitle("Room code")
+        .setMessage("Friends with the same code can find each other over the internet. Make a new room and"
+            + " send them the code, or type theirs. Up to 8 players fit in a room.")
+        .setView(code)
+        .setPositiveButton("Use this code", (dialog, which) -> {
+          String text = Rooms.code(code.getText().toString());
+          if (text == null) {
+            toast("A room code has " + Rooms.LENGTH + " letters and digits.");
+          } else {
+            enter(text, false);
+          }
+        })
+        .setNeutralButton("Make a new room", (dialog, which) -> enter(Rooms.newCode(), true))
+        .setNegativeButton("Cancel", null).show();
+  }
+
+  private void enter(String code, boolean made) {
+    Options.of(this).edit().putString(Options.ROOM, code).putBoolean(Options.IN_ROOM, true)
+        .putBoolean(Options.IN_PUBLIC, false)
+        .putBoolean(Options.ONLINE, true).commit();
+    refresh();
+    checkServer();
+    if (made) {
+      new AlertDialog.Builder(this).setTitle("Your room: " + code)
+          .setMessage("Send the code to your friends. They choose it at Online play. Only people with the"
+              + " code can join.\n\nThen in the game: Mother Base, Versus Ops. One of you hosts, the others"
+              + " use Host Search.")
+          .setPositiveButton("Send the code", (dialog, which) -> sendCode())
+          .setNegativeButton("OK", null).show();
+    } else {
+      explain("You are in room " + code + ". Everyone needs the same code.");
+    }
+  }
+
+  private void sendCode() {
+    Intent send = new Intent(Intent.ACTION_SEND);
+    send.setType("text/plain");
+    send.putExtra(Intent.EXTRA_TEXT, "Play " + Game.of(this).title + " with me! Room code: "
+        + Options.room(this) + " (at Online play in the HD Recomp app)");
+    startActivity(Intent.createChooser(send, "Send the room code"));
+  }
+
+  private String serverState = "";
+
+  private void checkServer() {
+    if (!Game.of(this).online || !Options.online(this) || Options.room(this).isEmpty()) {
+      return;
+    }
+    serverState = "looking for the server";
+    refresh();
+    new Thread(() -> {
+      String state = Rooms.check(this);
+      runOnUiThread(() -> {
+        if (!isFinishing() && !isDestroyed()) {
+          serverState = state;
+          refresh();
+        }
+      });
+    }, "Server").start();
+  }
+
+  /** Asks for the name that other players see. The first time it can also be left out. */
+  private void chooseName(String button, Runnable next, boolean first) {
+    EditText name = new EditText(this);
+    name.setSingleLine();
+    name.setHint("Your name, up to 15 letters");
+    name.setText(Options.player(this));
+    name.setSelection(name.length());
+    // The game shows up to 15 letters of its own font.
+    name.setFilters(new InputFilter[] {new InputFilter.LengthFilter(15),
+        (text, start, end, target, from, to) ->
+            text.subSequence(start, end).toString().replaceAll("[^A-Za-z0-9 _-]", "")});
+    new AlertDialog.Builder(this).setTitle("Online name")
+        .setMessage(first ? "Versus Ops lets you play with others over the internet. Choose the name that they see."
+            + " Do not use your real one. You can change all of this later at Online play."
+            : "Other players see this name in Versus Ops. You can change it here at any time.")
+        .setView(name)
+        .setPositiveButton(button, (dialog, which) -> {
+          String text = name.getText().toString().trim();
+          if (text.isEmpty()) {
+            toast("Type a name first.");
+            return;
+          }
+          put(Options.PLAYER, text);
+          if (first) {
+            Options.of(this).edit().putBoolean(Options.ONLINE, true).putBoolean(Options.IN_PUBLIC, true).commit();
+          }
+          refresh();
+          if (next != null) {
+            next.run();
+          }
+        })
+        .setNegativeButton(first ? "Play offline" : "Cancel", (dialog, which) -> {
+          if (first) {
+            Options.of(this).edit().putBoolean(Options.ONLINE, false).putBoolean(Options.IN_PUBLIC, false).commit();
+            next.run();
+          }
+        }).show();
+  }
+
+  private void choosePicture() {
+    List<Game.Picture> pictures = Game.of(this).pictures;
+    CharSequence[] names = new CharSequence[pictures.size()];
+    for (int i = 0; i < names.length; ++i) {
+      names[i] = pictures.get(i).name;
+    }
+    new AlertDialog.Builder(this).setTitle("Resolution")
+        .setSingleChoiceItems(names, Options.pictureIndex(this), (dialog, which) -> {
+          Options.of(this).edit().putString(Options.PICTURE, pictures.get(which).name).commit();
+          dialog.dismiss();
+          refresh();
+        })
+        .setNegativeButton("Cancel", null).show();
   }
 
   private void refreshPlay(boolean noDisc) {
@@ -407,6 +719,7 @@ public class LauncherActivity extends Activity {
         keepAccess(uri, data);
         put(Options.DISC, uri.toString());
         BuildService.STATE.error = null;
+        findArt();
       } catch (SecurityException e) {
         toast("Android did not give lasting access to that file.");
       }

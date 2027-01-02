@@ -14,6 +14,9 @@ void AddFpsOverlay(rex::ui::IUISystem& ui);
 /** Shows or hides it. From any thread. */
 void ShowFps(bool show);
 
+/** The frame rate now. */
+int Fps();
+
 /**
  * Writes one line a second to <folder>/perf-<time>.csv until Stop: frame rate, slowest frame, CPU use of
  * the busiest threads, core clocks and GPU load. With `sample`, it also interrupts the busy threads

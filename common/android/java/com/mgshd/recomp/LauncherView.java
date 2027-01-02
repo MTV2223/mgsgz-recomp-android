@@ -30,15 +30,18 @@ public final class LauncherView extends FrameLayout {
     }
   }
 
-  private final LinearLayout actions;
+  private final LinearLayout actions, live;
   final TextView play, version;
-  private final TextView note;
+  private final TextView note, title, subtitle;
+  private final View background;
+  private ArtView art;
   private ClipDrawable progress;
   private boolean progressShown;
 
   /** @param background The moving picture behind the title. */
   public LauncherView(Context context, String game, View background) {
     super(context);
+    this.background = background;
     setBackground(new GradientDrawable(
         GradientDrawable.Orientation.TL_BR, new int[] {Look.GLOW, Look.HULL, Look.ABYSS}));
 
@@ -58,11 +61,12 @@ public final class LauncherView extends FrameLayout {
     half.rightMargin = Look.dp(getContext(), 14);
     columns.addView(left, half);
 
-    TextView title = Look.text(getContext(), game, 76, Look.FOAM, 900);
+    // A long name in one line, so that it does not cover the picture.
+    title = Look.text(getContext(), game, game.length() > 12 ? 46 : 76, Look.FOAM, 900);
     title.setIncludeFontPadding(false);
     title.setLetterSpacing(-0.03f);
     name.addView(title);
-    TextView subtitle = Look.text(getContext(), "HD Recomp", 24, Look.SIGNAL, 500);
+    subtitle = Look.text(getContext(), "HD Recomp", 24, Look.SIGNAL, 500);
     subtitle.setIncludeFontPadding(false);
     name.addView(subtitle);
     version = Look.text(getContext(), "", 13, Look.MIST, 400);
@@ -80,6 +84,10 @@ public final class LauncherView extends FrameLayout {
     actions.setGravity(Gravity.CENTER_VERTICAL);
     scroll.addView(actions, new ScrollView.LayoutParams(-1, -2));
 
+    live = new LinearLayout(context);
+    live.setOrientation(LinearLayout.VERTICAL);
+    actions.addView(live, new LinearLayout.LayoutParams(-1, -2));
+
     play = Look.text(getContext(), "Play", 22, Look.ABYSS, 800);
     play.setGravity(Gravity.CENTER_VERTICAL);
     play.setPadding(Look.dp(getContext(), 18), 0, Look.dp(getContext(), 18), 0);
@@ -92,6 +100,48 @@ public final class LauncherView extends FrameLayout {
     note.setPadding(Look.dp(getContext(), 18), 0, Look.dp(getContext(), 18), Look.dp(getContext(), 10));
     note.setVisibility(GONE);
     actions.addView(note);
+  }
+
+  /** Shows the game's own picture instead of the drawn background, or that again if null. */
+  void setPicture(android.graphics.Bitmap picture, Art place) {
+    if (art != null) {
+      removeView(art);
+      art = null;
+    }
+    background.setVisibility(picture == null ? VISIBLE : INVISIBLE);
+    title.setVisibility(picture != null && place.named ? GONE : VISIBLE);
+    if (picture != null) {
+      art = new ArtView(getContext(), picture, place, Look.dp(getContext(), 372 + 28 + 14));
+      addView(art, 0, new LayoutParams(-1, -1));
+    }
+  }
+
+  /** Removes all messages. */
+  void clearLive() {
+    live.removeAllViews();
+  }
+
+  /** Adds a message over the main button. */
+  void addLive(String title, String text, Runnable action) {
+    LinearLayout box = new LinearLayout(getContext());
+    box.setOrientation(LinearLayout.VERTICAL);
+    int side = Look.dp(getContext(), 18), edge = Look.dp(getContext(), 10);
+    box.setPadding(side, edge, side, edge);
+    box.setBackground(Look.states(Look.shape(Look.HULL, Look.STEEL, 1), Look.shape(Look.HULL, Look.SIGNAL, 2)));
+    if (!title.isEmpty()) {
+      box.addView(Look.text(getContext(), title, 16, Look.SIGNAL, 700));
+    }
+    if (!text.isEmpty()) {
+      TextView body = Look.text(getContext(), text, 14, Look.FOAM, 400);
+      body.setMaxLines(3);
+      body.setEllipsize(TextUtils.TruncateAt.END);
+      box.addView(body);
+    }
+    Look.clickable(box);
+    box.setOnClickListener(view -> action.run());
+    LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(-1, -2);
+    size.bottomMargin = edge;
+    live.addView(box, size);
   }
 
   /** Sets the main button, a line under it or null, and how much of the button is filled. */

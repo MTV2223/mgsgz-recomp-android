@@ -19,14 +19,13 @@ once. It is a fan project, not made or supported by Konami. Please do not ask fo
 
 ## What to expect
 
-- Tested on one device so far: Retroid Pocket 6 (Snapdragon 8 Gen 2), at 720p. The main mission and its cutscenes run
-  at a steady 30 FPS there. The other missions are not tested yet. That is where you come in.
-- This game asks a lot more of a phone than the HD Collection. A slower chip than the Snapdragon 8 Gen 2 will
-  most likely not hold 30 FPS yet. Reports from other devices help a lot, also when it runs badly.
+- On a Retroid Pocket 6 (Snapdragon 8 Gen 2) the main mission runs at 50 to 60 FPS most of the time, at 720p, with
+  dips in big fights and explosions. It is the one device tested so far. The other missions are less tested. Reports
+  from other devices help a lot, also when it runs badly.
+- The picture comes from **Fox-Vulkan**, a renderer made for this game's engine that runs on the phone's GPU directly,
+  instead of emulating the Xbox's GPU as the first version did.
 - Needs Android 13 or newer, 64 bit, and a device with 8 GB of memory or more. Snapdragon with an Adreno 7xx GPU is
   recommended, because the app includes the Turnip driver by Mr_Purple_666 for it. Other GPUs are untested.
-- In the first minutes some objects appear a moment late, while the app prepares their shaders. They are kept, so this
-  gets better each time you play.
 - Best with a gamepad, built in or connected. Without one, touch controls show on the screen.
 - Online features and the companion app of the time do not work.
 
@@ -38,21 +37,32 @@ once. It is a fan project, not made or supported by Konami. Please do not ask fo
 
 ## Install and play
 
-1. Download `MGSGZ-Recomp-App-v0.14.apk` from the [releases](https://github.com/MTV2223/mgsgz-recomp-android/releases)
+1. Download `MGSGZ-Recomp-App-v0.36.apk` from the [releases](https://github.com/MTV2223/mgsgz-recomp-android/releases)
    and install it.
 2. Copy your ISO to the device. Open the app and tap **Choose your disc**.
 3. Tap **Build the game** and wait until it says **Play**. This happens once and takes roughly 5 to 10
    minutes on a Snapdragon 8 Gen 2, longer on slower chips. All cores are busy, so the device gets warm.
-4. In the game, **Back** opens the quick menu, with the settings below and Quit.
+4. Tap **Play**. The first start takes a few minutes longer: the app translates the game's graphics programs for your
+   GPU and shows how many are left. They are kept.
+5. In the game, **Back** opens the quick menu, with the settings below and Quit.
 
 Keep the ISO on the device, the game reads its data from there.
 
-**Steady 30 FPS:** on at first. The frames come at an even pace. Switch it off in the quick menu to let the game run as
-fast as it can.
+**Frame rate:** up to 60 FPS, in the quick menu. 40 or 30 keep the device cooler and the battery going longer.
+
+**Draw distance:** how far away plants and small things appear. Further costs speed.
+
+**Renderer:** on the start screen. If the game doesn't start or looks wrong with Fox-Vulkan, the emulated GPU of the first
+version is still there. After two starts without a picture the app changes to it by itself.
+
+**Home screen icon:** puts an icon with the game's art, taken from your disc, on your home screen.
+
+**News:** the start screen shows messages about the apps and tells you when a new version is out. For that it
+reads two small pages on GitHub.
 
 **Gyro aiming:** press **Back** in the game and turn on **Gyro aiming**. Move the device while you aim over the shoulder,
 in first person or with the binoculars, also together with the stick. It gets finer with the zoom by itself. **Gyro
-sensitivity** goes from 50% to 300%. It is off at first.
+sensitivity** goes from 25% to 300%. It is off at first.
 
 **Touch controls:** an Xbox gamepad on the screen. It shows by itself when no gamepad is connected. Set it to **Always**
 or **Off** on the start screen or in the quick menu. The left stick starts where your thumb lands on the left half, the
@@ -72,12 +82,13 @@ only seconds.
    device model, Android version, driver, the name of your disc file and performance numbers.
 3. Open an issue here with the ZIP, where in the game it happened, and a picture or video if you can.
 
-If the game looks wrong, also try with **Fast graphics** off and tell us whether that changes it.
+If the game looks wrong, also try with the other **Renderer** and tell us whether that changes it.
 
 ## Known problems
 
-- Short hitches the first time an area or an effect is seen.
-- 720p and 30 FPS for now.
+- Some plants and signs appear late as you come closer.
+- Short dips in big fights.
+- 720p for now.
 
 ## More native ports
 
@@ -85,6 +96,12 @@ Looking for more games that run natively on Android handhelds? See [Recompa](htt
 open source launcher and catalog of ports. This project is not in its catalog yet.
 
 ## Credits
+
+Fox-Vulkan is based on [Fox-Metal](https://github.com/akash-mondal) by akash-mondal, the native renderer for The Phantom
+Pain on the Mac and iPhone, and learned from MYusufY's mgsv-gz-switch-research. It draws through
+[Plume](https://github.com/renderbag/plume) and translates shaders with
+[XenosRecomp](https://github.com/hedge-dev/XenosRecomp) and Microsoft's
+[DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler). Thank you!
 
 [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) by Tom Clay, built on the work of the
 [Xenia](https://xenia.jp) project. Turnip is part of [Mesa](https://mesa3d.org), built by Mr_Purple_666.
@@ -95,6 +112,14 @@ The compiler in the app is the Clang of [Zig](https://ziglang.org), unchanged.
 
 ## The source
 
-`mgsgz/` has the fixes for this game, `common/` the app and what all the games share, `tools/app/` the scripts that
-pack the app. The SDK is ReXGlue 0.16.0 with the changes in `patches/`: apply them to the v0.16.0 source, the sdl3 one
-in `thirdparty/sdl3`.
+- `mgsgz/` has the fixes for this game, `common/` the app and what all the games share, `tools/app/` the scripts that
+  pack the app.
+- `fox/` is Fox-Vulkan. Changed from Fox-Metal: Vulkan on Android, no geometry shaders, uniform buffers for constants, the
+  recording on several threads, skipped work whose result nothing reads, draws tested on the GPU, and much more.
+- `shade/` is the shader translator that runs on the device. It needs XenosRecomp and DXC next to it.
+- `patches/` has our changes to others' sources: ReXGlue SDK 0.16.0 (and its `thirdparty/FFmpeg` and `thirdparty/sdl3`),
+  Plume at 230c502 (in `plume/`) and XenosRecomp at 990d03b (in `xr/`). DXC is unchanged, at b106a961.
+
+## License
+
+GPL-3.0, see `LICENSE`. The parts by others keep their own licenses.

@@ -128,6 +128,132 @@ index 47adebb..9780a58 100644
  class REX_GPU_API GraphicsSettings final : public SettingOwner {
   public:
    GraphicsSettings();
+diff --git a/include/rex/gpu/title_renderer.h b/include/rex/gpu/title_renderer.h
+new file mode 100644
+index 0000000..033302a
+--- /dev/null
++++ b/include/rex/gpu/title_renderer.h
+@@ -0,0 +1,66 @@
++/**
++ * @file        title_renderer.h
++ * @brief       A title that draws its own frames, while the Xenos command processor keeps running
++ *
++ * The title's Direct3D calls are captured by the title itself. The command processor still executes
++ * the command stream, for the fences, interrupts and counters that the title waits for, and for the
++ * draws that write to memory. It does not draw or present anything.
++ *
++ * The calls and their order are those of Fox-Metal's changes to ReXGlue 0.10 (GPL-3.0).
++ */
++#pragma once
++
++#include <rex/platform.h>
++#include <rex/types.h>
++
++namespace rex::gpu {
++
++/** Called on the thread of the command processor. Addresses are guest physical. */
++struct TitleRenderer {
++  bool active = false; /**< Set before the title starts, and not changed after. */
++
++  void (*ring_buffer)(u32 address, u32 size) = nullptr;
++  void (*indirect_buffer)(u32 address, u32 dwords, const u32* registers) = nullptr;
++  /** Before a draw packet, whose first dword is at address. */
++  void (*draw)(u32 address, const u32* registers, u64 pixel_ucode_hash, u64 vertex_ucode_hash,
++               const u32* vertex_ucode, u32 vertex_ucode_dwords) = nullptr;
++  void (*draw_info)(u32 address, u32 primitive_type, u32 count) = nullptr;
++  /** Returns the value to store for an EVENT_WRITE_SHD packet. */
++  u32 (*fence)(u32 address, u32 value, u32 endian) = nullptr;
++  void (*idle)() = nullptr; /**< Once, after 2 ms without commands. */
++  void (*swap)(u64 index) = nullptr;
++  void (*memexport_queued)(u32 address, u32 size) = nullptr;
++  void (*memexport_written)(u32 address, u32 size) = nullptr;
++  /** Around a memory copy that the command processor does itself, in place of the title's shader. */
++  void (*memory_copy_begin)(u32 address, u32 size) = nullptr;
++  void (*memory_copy_end)(u32 address, u32 size) = nullptr;
++
++  /** Eight words of the title's, a bit for each float constant: set when a packet writes it. */
++  u64* written_constants = nullptr;
++
++  // Set by the command processor, for the title. From any thread. The microcode is big endian.
++  /** The float constants that a shader can read. Returns false if it can be any. */
++  bool (*float_constants)(bool pixel, const u32* ucode, u32 dwords, u64 out[4]) = nullptr;
++  /** The texture fetch constants that a shader reads, as bits. */
++  u32 (*texture_fetches)(bool pixel, const u32* ucode, u32 dwords) = nullptr;
++};
++
++/** The one of the process. */
++REX_API TitleRenderer& GetTitleRenderer();
++
++/** Notes the float constants in a run of registers, for TitleRenderer::written_constants. */
++inline void NoteWrittenConstants(u64* written, u32 first_register, u32 count) {
++  if (!written || !count || first_register >= 0x4800 || first_register + count <= 0x4000) {
++    return;
++  }
++  const u32 first = (first_register < 0x4000 ? 0 : first_register - 0x4000) >> 2;
++  const u32 end = first_register + count > 0x4800 ? 0x800 : first_register + count - 0x4000;
++  for (u32 i = first, last = (end - 1) >> 2; i <= last;) {
++    const u32 bit = i & 63;
++    const u32 run = last - i + 1 < 64 - bit ? last - i + 1 : 64 - bit;
++    written[i >> 6] |= (run == 64 ? ~u64(0) : (u64(1) << run) - 1) << bit;
++    i += run;
++  }
++}
++
++}  // namespace rex::gpu
+diff --git a/include/rex/kernel/wait_profile.h b/include/rex/kernel/wait_profile.h
+new file mode 100644
+index 0000000..f8c6cad
+--- /dev/null
++++ b/include/rex/kernel/wait_profile.h
+@@ -0,0 +1,31 @@
++/**
++ * @file        kernel/wait_profile.h
++ * @brief       What the guest's threads wait for, and which of its functions asked
++ */
++#pragma once
++
++#include <chrono>
++
++#include <rex/platform.h>
++#include <rex/types.h>
++
++namespace rex::kernel {
++
++/** Counts the time that the calling guest thread blocks while it lives. */
++class REX_KERNEL_API WaitProfileScope {
++ public:
++  /** @param object The guest address or handle waited on, or the microseconds of a delay. */
++  explicit WaitProfileScope(u32 object) : object_(object), start_(std::chrono::steady_clock::now()) {}
++  ~WaitProfileScope();
++  WaitProfileScope(const WaitProfileScope&) = delete;
++  WaitProfileScope& operator=(const WaitProfileScope&) = delete;
++
++ private:
++  u32 object_;
++  std::chrono::steady_clock::time_point start_;
++};
++
++/** Logs the longest waits of each busy thread since the last call, per frame. */
++REX_KERNEL_API void LogWaitProfile(u32 frames);
++
++}  // namespace rex::kernel
+diff --git a/include/rex/platform/thread.h b/include/rex/platform/thread.h
+index 2b92fca..e2845dc 100644
+--- a/include/rex/platform/thread.h
++++ b/include/rex/platform/thread.h
+@@ -70,6 +70,12 @@ REX_API void SetCurrentThreadPriority(i32 priority);
+ /** Yields the calling thread to the scheduler and issues a full memory barrier. */
+ REX_API void MaybeYield();
+ 
++/**
++ * MaybeYield for a thread that calls it in a loop until another thread is done. After 30 us of that
++ * it sleeps a little each time, so that it does not take a core from the thread that it waits for.
++ */
++REX_API void YieldInLoop();
++
+ /** Issues a full memory barrier. */
+ REX_API void SyncMemory();
+ 
 diff --git a/include/rex/ui/dialog.h b/include/rex/ui/dialog.h
 index d3dfeda..929d4b3 100644
 --- a/include/rex/ui/dialog.h
@@ -264,6 +390,85 @@ index 6107c0f..151d1f9 100644
  };
  
  /** Periods a stream may stay over apu.peak_limit before the guard silences it. */
+diff --git a/src/base/CMakeLists.txt b/src/base/CMakeLists.txt
+index 05cd832..eb9cbee 100644
+--- a/src/base/CMakeLists.txt
++++ b/src/base/CMakeLists.txt
+@@ -6,6 +6,7 @@ add_library(rexbase SHARED)
+ target_sources(
+   rexbase
+   PRIVATE bit_map.cpp
++          title_renderer.cpp
+           bit_stream.cpp
+           byte_stream.cpp
+           byte_swap.cpp
+diff --git a/src/base/threading_posix.cpp b/src/base/threading_posix.cpp
+index 41b9f7b..18be47f 100644
+--- a/src/base/threading_posix.cpp
++++ b/src/base/threading_posix.cpp
+@@ -50,6 +50,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
+ #include <mach/mach.h>
+ #else
+ #include <sys/eventfd.h>
++#include <sys/prctl.h>
+ #endif
+ #include <sys/socket.h>
+ #include <sys/syscall.h>
+@@ -229,6 +230,25 @@ void MaybeYield() {
+   __sync_synchronize();
+ }
+ 
++void YieldInLoop() {
++  using Clock = std::chrono::steady_clock;
++  thread_local Clock::time_point since, last;
++  const auto now = Clock::now();
++  if (now - last > std::chrono::microseconds(20)) {  // It did something else since the last call.
++    since = now;
++  }
++  if (now - since < std::chrono::microseconds(30)) {
++    MaybeYield();
++  } else {
++#if REX_PLATFORM_LINUX || REX_PLATFORM_ANDROID
++    thread_local const int slack = prctl(PR_SET_TIMERSLACK, 5000);  // 50 us otherwise.
++    (void)slack;
++#endif
++    SleepFor(std::chrono::microseconds(50));
++  }
++  last = Clock::now();
++}
++
+ void SyncMemory() {
+   __sync_synchronize();
+ }
+diff --git a/src/base/threading_win.cpp b/src/base/threading_win.cpp
+index 39fb11a..bdd151e 100644
+--- a/src/base/threading_win.cpp
++++ b/src/base/threading_win.cpp
+@@ -98,6 +98,10 @@ void SetCurrentThreadPriority(i32 priority) {
+   SetThreadPriority(GetCurrentThread(), priority);
+ }
+ 
++void YieldInLoop() {
++  MaybeYield();
++}
++
+ void MaybeYield() {
+   SwitchToThread();
+   MemoryBarrier();
+diff --git a/src/base/title_renderer.cpp b/src/base/title_renderer.cpp
+new file mode 100644
+index 0000000..f3cfcdc
+--- /dev/null
++++ b/src/base/title_renderer.cpp
+@@ -0,0 +1,8 @@
++#include <rex/gpu/title_renderer.h>
++
++namespace rex::gpu {
++TitleRenderer& GetTitleRenderer() {
++  static TitleRenderer renderer;
++  return renderer;
++}
++}  // namespace rex::gpu
 diff --git a/src/gpu/graphics_system.cpp b/src/gpu/graphics_system.cpp
 index 803ad7d..a99ebdf 100644
 --- a/src/gpu/graphics_system.cpp
@@ -313,10 +518,24 @@ index b888b85..0c36747 100644
      vulkan/primitive_processor.cpp
      vulkan/render_target_cache.cpp
 diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
-index 1c2bb85..09d6048 100644
+index 1c2bb85..0d9ce42 100644
 --- a/src/gpu/xenos/command_processor.cpp
 +++ b/src/gpu/xenos/command_processor.cpp
-@@ -26,6 +26,7 @@
+@@ -13,6 +13,8 @@
+ #include <algorithm>
+ #include <array>
+ #include <chrono>
++#include <cstdlib>
++#include <thread>
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstring>
+@@ -22,10 +24,12 @@
+ 
+ #include <format>
+ 
++#include <rex/gpu/title_renderer.h>
+ #include <rex/bit.h>
  #include <rex/platform/perf.h>
  #include <rex/logging/log_category.h>
  #include <rex/chrono.h>
@@ -324,7 +543,7 @@ index 1c2bb85..09d6048 100644
  #include "gpu/xenos/command_processor.h"
  #include "gpu/xenos/draw_range_gather.h"
  #include "gpu/xenos/xenos_graphics_driver_base.h"
-@@ -356,6 +357,7 @@ void CommandProcessor::WorkerThreadMain() {
+@@ -356,12 +360,24 @@ void CommandProcessor::WorkerThreadMain() {
      u32 write_ptr_index = write_ptr_index_.load();
      if (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index) {
        REX_PROFILE_SCOPE("Wait for guest commands");
@@ -332,14 +551,285 @@ index 1c2bb85..09d6048 100644
  #ifdef REXGLUE_ENABLE_PERF_COUNTERS
        const u64 idle_start = rex::Clock::GetHostTickCount();
  #endif
-@@ -1166,6 +1168,7 @@ void CommandProcessor::WaitForRegisterOrMemory(memory::RingBuffer* reader, bool
+       PrepareForWait();
++      const rex::gpu::TitleRenderer& title_renderer = rex::gpu::GetTitleRenderer();
++      if (title_renderer.active) {
++        FinishPendingMemexport(1);
++      }
++      const auto idle_since = std::chrono::steady_clock::now();
++      bool idle_reported = !title_renderer.active || !title_renderer.idle;
+       do {
+-        const int wait_time_ms = 5;
++        if (!idle_reported &&
++            std::chrono::steady_clock::now() - idle_since >= std::chrono::milliseconds(2)) {
++          title_renderer.idle();
++          idle_reported = true;
++        }
++        const int wait_time_ms = idle_reported ? 5 : 1;
+         rex::platform::Wait(write_ptr_index_event_.get(), true,
+                             std::chrono::milliseconds(wait_time_ms));
+         write_ptr_index = write_ptr_index_.load();
+@@ -403,6 +419,10 @@ void CommandProcessor::InitializeRingBuffer(u32 ptr, u32 size_log2) {
+     read_ptr_published_ = 0;
+     primary_buffer_ptr_ = ptr;
+     primary_buffer_size_ = static_cast<u32>(1) << (size_log2 + 3);
++    if (const auto& title_renderer = rex::gpu::GetTitleRenderer();
++        title_renderer.active && title_renderer.ring_buffer) {
++      title_renderer.ring_buffer(ptr & kPhysicalAddressMask, primary_buffer_size_);
++    }
+   });
+ }
+ 
+@@ -450,6 +470,9 @@ void CommandProcessor::WriteRegister(u32 index, u32 value) {
+ 
+   // Volatile for the WAIT_REG_MEM loop.
+   const_cast<volatile u32&>(regs.values[index]) = value;
++  if (index >= 0x4000 && index < 0x4800) {
++    NoteWrittenConstants(GetTitleRenderer().written_constants, index, 1);
++  }
+   if (!IsKnownRegister(index)) [[unlikely]] {
+     REXGPU_WARN_ONCE(unknown_write_once_, index, "GPU: Write to unknown register ({:04X} = {:08X})",
+                      index, value);
+@@ -579,6 +602,7 @@ void CommandProcessor::WriteRegister(u32 index, u32 value) {
+ 
+ void CommandProcessor::WriteRegistersFromMem(u32 start_index, u32* base, u32 num_registers) {
+   const RegisterRunMasks& masks = GetRegisterRunMasks();
++  NoteWrittenConstants(GetTitleRenderer().written_constants, start_index, num_registers);
+   const u32 end = start_index + num_registers;
+   const u32 file_end = std::min(end, kRegisterCount);
+   u32 index = start_index;
+@@ -862,6 +886,38 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, u32 packet
+     }
    }
+ 
++  // Copies of what draws wrote to memory have to land before a packet that lets the title see them.
++  if (rex::gpu::GetTitleRenderer().active) {
++    switch (opcode) {
++      case PM4_NOP:
++      case PM4_INDIRECT_BUFFER:
++      case PM4_INDIRECT_BUFFER_PFD:
++      case PM4_DRAW_INDX:
++      case PM4_DRAW_INDX_2:
++      case PM4_SET_CONSTANT:
++      case PM4_SET_CONSTANT2:
++      case PM4_LOAD_ALU_CONSTANT:
++      case PM4_SET_SHADER_CONSTANTS:
++      case PM4_IM_LOAD:
++      case PM4_IM_LOAD_IMMEDIATE:
++      case PM4_INVALIDATE_STATE:
++      case PM4_SET_BIN_MASK_LO:
++      case PM4_SET_BIN_MASK_HI:
++      case PM4_SET_BIN_SELECT_LO:
++      case PM4_SET_BIN_SELECT_HI:
++      case PM4_SET_BIN_MASK:
++      case PM4_SET_BIN_SELECT:
++      case PM4_CONTEXT_UPDATE:
++      case PM4_EVENT_WRITE:
++      case PM4_WAIT_REG_MEM:  // only if it has to wait
++      case PM4_EVENT_WRITE_SHD:  // held back until they are there
++        break;
++      default:
++        FinishPendingMemexport(0x100 | opcode);
++        break;
++    }
++  }
++
+   bool result = false;
+   switch (opcode) {
+     case PM4_ME_INIT:
+@@ -1085,6 +1141,11 @@ bool CommandProcessor::ExecutePacketType3_INDIRECT_BUFFER(memory::RingBuffer* re
+   u32 list_length = reader->ReadAndSwap<u32>();
+   REX_ASSERT((list_length & ~0xFFFFF) == 0);
+   list_length &= 0xFFFFF;
++  if (const auto& title_renderer = rex::gpu::GetTitleRenderer();
++      title_renderer.active && title_renderer.indirect_buffer) {
++    title_renderer.indirect_buffer(list_ptr & kPhysicalAddressMask, list_length,
++                                   register_file_->values);
++  }
+   ExecuteIndirectBuffer(GPUToCPU(list_ptr), list_length);
+   return true;
+ }
+@@ -1113,8 +1174,11 @@ void CommandProcessor::WaitForRegisterOrMemory(memory::RingBuffer* reader, bool
+       rex::platform::MaybeYield();
+     } else {
+       const u32 doublings = std::min<u32>(attempts - kYields, 5);
+-      rex::platform::SleepFor(
+-          std::chrono::microseconds(std::min<u32>(kLongestSleepMicroseconds, 50u << doublings)));
++      // The title renderer's frame and the title's fences wait for this thread: short sleeps, for
++      // the 10 ms or so that such a wait lasts.
++      const bool title = rex::gpu::GetTitleRenderer().active && attempts < 300;
++      rex::platform::SleepFor(std::chrono::microseconds(
++          title ? 50u : std::min<u32>(kLongestSleepMicroseconds, 50u << doublings)));
+     }
+     ++attempts;
+   };
+@@ -1164,8 +1228,29 @@ void CommandProcessor::WaitForRegisterOrMemory(memory::RingBuffer* reader, bool
+   if (is_matched()) {
+     return;
+   }
++  if (rex::gpu::GetTitleRenderer().active) {
++    FinishPendingMemexport(2);
++  }
  
    REX_PROFILE_SCOPE("Wait for register or memory");
 +  const FrameTime::Scope frame_work(FrameWork::kGameWait);
++  const auto wait_start = std::chrono::steady_clock::now();
++  const ScopeGuard note_wait([&] {
++    const auto us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
++                                         std::chrono::steady_clock::now() - wait_start)
++                                         .count());
++    title_waits_us_ += us;
++    ++title_waits_;
++    if (us > title_wait_longest_us_) {
++      title_wait_longest_us_ = us;
++      title_wait_address_ = poll_reg_addr;
++      title_wait_ref_ = ref;
++    }
++    if (us > 15000 && rex::gpu::GetTitleRenderer().active) {
++      REXGPU_INFO("Command stream waited {:.1f} ms for {} {:08X} (function {}, ref {:08X}, mask {:08X})",
++                  us / 1000.0, is_memory ? "memory" : "register", poll_reg_addr, wait_function, ref, mask);
++    }
++  });
    do {
      // The guest may wait for ring space before it writes what this packet waits on. A wait in an
      // indirect buffer publishes only up to the primary packet that started the buffer.
+@@ -1315,10 +1400,38 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
+   } else {
+     data_value = value;
+   }
++  if (const auto& title_renderer = rex::gpu::GetTitleRenderer();
++      title_renderer.active && title_renderer.fence) {
++    data_value = title_renderer.fence(address & ~u32(3), data_value, address & 3);
++  }
++  // A fence after draws that wrote to memory is stored once their bytes are there. The command stream
++  // goes on meanwhile, for 3 ms at most, so that a run of copies with a fence after every few of
++  // them makes one round trip to the GPU. If the title waits for the fence, the stream runs dry, and
++  // that ends it at once.
++  if (rex::gpu::GetTitleRenderer().active && (HasPendingMemexport() || !held_fences_.empty())) {
++    const auto now = std::chrono::steady_clock::now();
++    if (held_fences_.empty()) {
++      held_since_ = now;
++    }
++    held_fences_.push_back({address, data_value});
++    if (now - held_since_ >= std::chrono::microseconds(3000)) {
++      FinishPendingMemexport(5);
++    }
++    return true;
++  }
+   StorePacketDword(address, data_value);
+   return true;
+ }
+ 
++void CommandProcessor::FinishPendingMemexport(u32 reason) {
++  title_flush_reason_ = reason;
++  FlushPendingMemexport();
++  for (const HeldFence& fence : held_fences_) {
++    StorePacketDword(fence.address, fence.value);
++  }
++  held_fences_.clear();
++}
++
+ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_EXT(memory::RingBuffer* reader,
+                                                           [[maybe_unused]] u32 packet,
+                                                           [[maybe_unused]] u32 count) {
+@@ -1470,8 +1583,46 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader,
+   return true;
+ }
+ 
++void CommandProcessor::ReportDrawPacket(memory::RingBuffer* reader) {
++  const auto& title_renderer = rex::gpu::GetTitleRenderer();
++  if (!title_renderer.active || !title_renderer.draw) {
++    return;
++  }
++  // What earlier draws wrote to memory lands later: before a packet that lets the title see it, and
++  // before the swap. The title is told of it in order (memexport_queued) and reads it once the frame
++  // is there. Waiting before every other draw instead made each of the 150 texture copies of a frame
++  // that loads an area a round trip to the GPU: 100 to 400 ms a frame.
++  if (!held_fences_.empty() &&
++      std::chrono::steady_clock::now() - held_since_ >= std::chrono::microseconds(3000)) {
++    FinishPendingMemexport(5);
++  }
++  static const bool wait_for_draws = std::getenv("REX_TEST_WAIT_FOR_DRAWS") != nullptr;
++  if (wait_for_draws) {
++    const auto exports = [](const Shader* shader) {
++      return shader && shader->IsUcodeAnalyzed() && shader->GetMemExportEMWritten();
++    };
++    if (!exports(active_vertex_shader_) && !exports(active_pixel_shader_)) {
++      FinishPendingMemexport(3);
++    }
++  }
++  constexpr u32 kAnyAddress = 0x1000;
++  const u8* const base =
++      GetPhysicalForRead<u8>(physical_memory_, kAnyAddress, sizeof(u32)) - kAnyAddress;
++  title_draw_packet_ =
++      static_cast<u32>(reinterpret_cast<const u8*>(reader->GetBuffer()) + reader->GetReadOffset() -
++                       base) -
++      static_cast<u32>(sizeof(u32));
++  title_renderer.draw(
++      title_draw_packet_, register_file_->values,
++      active_pixel_shader_ ? active_pixel_shader_->GetUcodeDataHash() : 0,
++      active_vertex_shader_ ? active_vertex_shader_->GetUcodeDataHash() : 0,
++      active_vertex_shader_ ? active_vertex_shader_->GetUcodeDwords() : nullptr,
++      active_vertex_shader_ ? static_cast<u32>(active_vertex_shader_->GetUcodeDwordCount()) : 0);
++}
++
+ bool CommandProcessor::ExecutePacketType3_DRAW_INDX(memory::RingBuffer* reader, u32 packet,
+                                                     u32 count) {
++  ReportDrawPacket(reader);
+   u32 count_remaining = count;
+   REX_ASSERT(count_remaining != 0);
+   if (!count_remaining) {
+@@ -1485,6 +1636,7 @@ bool CommandProcessor::ExecutePacketType3_DRAW_INDX(memory::RingBuffer* reader,
+ 
+ bool CommandProcessor::ExecutePacketType3_DRAW_INDX_2(memory::RingBuffer* reader, u32 packet,
+                                                       u32 count) {
++  ReportDrawPacket(reader);
+   return ExecutePacketType3Draw(reader, packet, "PM4_DRAW_INDX_2", 0, count);
+ }
+ 
+diff --git a/src/gpu/xenos/command_processor.h b/src/gpu/xenos/command_processor.h
+index b99a0ef..a811f21 100644
+--- a/src/gpu/xenos/command_processor.h
++++ b/src/gpu/xenos/command_processor.h
+@@ -12,6 +12,7 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <chrono>
+ #include <bit>
+ #include <cstring>
+ #include <memory>
+@@ -278,6 +279,30 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
+   virtual void SyncCoherency();
+   /** Called after a packet stored to guest memory, with the physical address of the store. */
+   virtual void OnPacketMemoryWrite([[maybe_unused]] u32 address, [[maybe_unused]] u32 length) {}
++  /** With a title that draws its own frames: copies the queued memory writes of draws to the title. */
++  virtual void FlushPendingMemexport() {}
++  /** Whether draws wrote to memory that has not reached the title's memory yet. */
++  virtual bool HasPendingMemexport() const { return false; }
++  /** FlushPendingMemexport, then the fences that came after those draws. */
++  void FinishPendingMemexport(u32 reason);
++  /** Tells such a title about the draw packet at the reader. */
++  void ReportDrawPacket(memory::RingBuffer* reader);
++  u32 title_draw_packet_ = 0;
++  struct HeldFence {
++    u32 address, value;
++  };
++  std::vector<HeldFence> held_fences_;
++
++ protected:
++  /** The waits of the command stream on registers and memory since they were last logged. */
++  u64 title_waits_ = 0;
++  u64 title_waits_us_ = 0;
++  u64 title_wait_longest_us_ = 0;
++  u32 title_wait_address_ = 0;
++  u32 title_wait_ref_ = 0;
++
++  std::chrono::steady_clock::time_point held_since_;
++  u32 title_flush_reason_ = 0;  // what FlushPendingMemexport is called for (log)
+   /** Called where fetches have to see the stores of the packets before. */
+   virtual void OnFetchCacheInvalidate() {}
+   /**
 diff --git a/src/gpu/xenos/draw_extent_estimator.cpp b/src/gpu/xenos/draw_extent_estimator.cpp
 index 3239031..ab060c3 100644
 --- a/src/gpu/xenos/draw_extent_estimator.cpp
@@ -2059,6 +2549,29 @@ index 22c1d76..fa93630 100644
    /**
     * Appends a header and room for its arguments.
     *
+diff --git a/src/gpu/xenos/host/presenter.cpp b/src/gpu/xenos/host/presenter.cpp
+index 9d9ab84..078030c 100644
+--- a/src/gpu/xenos/host/presenter.cpp
++++ b/src/gpu/xenos/host/presenter.cpp
+@@ -14,6 +14,7 @@
+ #include <cctype>
+ #include <utility>
+ 
++#include <rex/gpu/title_renderer.h>
+ #include <rex/assert.h>
+ #include <rex/logging/log_category.h>
+ #include <rex/ui/window.h>
+@@ -75,6 +76,10 @@ Presenter::~Presenter() {
+ void Presenter::SetWindowSurfaceFromUIThread(gpu::IPresentationHost* new_host,
+                                              gpu::Surface* new_surface) {
+   REX_ASSERT(!is_executing_ui_drawers_);
++  if (rex::gpu::GetTitleRenderer().active) {
++    // The window belongs to the title's own renderer.
++    new_surface = nullptr;
++  }
+ 
+   REX_ASSERT(!(new_surface && !new_host));
+ 
 diff --git a/src/gpu/xenos/host/vulkan/memory_meter.h b/src/gpu/xenos/host/vulkan/memory_meter.h
 new file mode 100644
 index 0000000..09c46ab
@@ -3659,10 +4172,10 @@ index 0364661..fd11db5 100644
    IPhysicalMemory& physical_memory_;
    IPhysicalWriteWatch& write_watch_;
 diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
-index 4b9aaf2..6f70263 100644
+index 4b9aaf2..35e16c8 100644
 --- a/src/gpu/xenos/vulkan/command_processor.cpp
 +++ b/src/gpu/xenos/vulkan/command_processor.cpp
-@@ -9,6 +9,9 @@
+@@ -9,12 +9,16 @@
   * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
   */
  
@@ -3672,10 +4185,18 @@ index 4b9aaf2..6f70263 100644
  #include <algorithm>
  #include <array>
  #include <bit>
-@@ -26,11 +29,13 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <iterator>
++#include <map>
+ #include <mutex>
+ #include <span>
+ #include <string>
+@@ -26,11 +30,14 @@
  #include <SPIRV/GlslangToSpv.h>
  #include <glslang/Public/ShaderLang.h>
  #include <glslang/build_info.h>
++#include <rex/gpu/title_renderer.h>
 +#include <rex/gpu/graphics_system.h>
  #include <rex/assert.h>
  #include <rex/platform/perf.h>
@@ -3686,7 +4207,7 @@ index 4b9aaf2..6f70263 100644
  #include "gpu/xenos/draw_range_gather.h"
  #include "gpu/xenos/draw_state.h"
  #include "xenos/shader/shader.h"
-@@ -55,6 +60,7 @@
+@@ -55,6 +62,7 @@
  #include <rex/xenos/state.h>
  #include <rex/types.h>
  #include <rex/memory/endian.h>
@@ -3694,7 +4215,7 @@ index 4b9aaf2..6f70263 100644
  #include "gpu/xenos/host/vulkan/vulkan_presenter.h"
  #include "gpu/xenos/host/vulkan/vulkan_objects.h"
  
-@@ -275,6 +281,7 @@ VulkanCommandProcessor::VulkanCommandProcessor(VulkanXenosGraphicsDriver* graphi
+@@ -275,6 +283,7 @@ VulkanCommandProcessor::VulkanCommandProcessor(VulkanXenosGraphicsDriver* graphi
                                                 IGuestInterrupts& interrupts)
      : CommandProcessor(graphics_system, info, memory, watch, interrupts),
        deferred_command_buffer_(*this),
@@ -3702,7 +4223,7 @@ index 4b9aaf2..6f70263 100644
        transient_descriptor_allocator_uniform_buffer_(
            static_cast<const gpu::vulkan::VulkanProvider*>(graphics_system->GetProvider())
                ->GetVulkanDevice(),
-@@ -313,6 +320,8 @@ void VulkanCommandProcessor::InitializeShaderStorage(const std::filesystem::path
+@@ -313,6 +322,8 @@ void VulkanCommandProcessor::InitializeShaderStorage(const std::filesystem::path
                                                       u32 title_id, bool blocking) {
    CommandProcessor::InitializeShaderStorage(cache_root, title_id, blocking);
    pipeline_cache_->InitializeShaderStorage(cache_root, title_id, blocking);
@@ -3711,15 +4232,52 @@ index 4b9aaf2..6f70263 100644
  }
  
  bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
-@@ -411,6 +420,7 @@ bool VulkanCommandProcessor::CompileGLSLToSPIRV(VkShaderStageFlagBits stage,
+@@ -410,7 +421,44 @@ bool VulkanCommandProcessor::CompileGLSLToSPIRV(VkShaderStageFlagBits stage,
+   return CompileGLSLToSPIRVInternal(glslang_stage, source, spirv_out, error_out);
  }
  
++namespace {
++bool FindFloatConstants(bool pixel, const u32* ucode, u32 dwords, u64 out[4]) {
++  std::fill_n(out, 4, UINT64_MAX);
++  if (!ucode || !dwords) {
++    return false;
++  }
++  Shader shader(pixel ? xenos::ShaderType::kPixel : xenos::ShaderType::kVertex, 0, ucode, dwords);
++  string::StringBuffer disassembly;
++  shader.AnalyzeUcode(disassembly, "");
++  const auto& map = shader.GetConstantRegisterMap();
++  if (map.float_dynamic_addressing) {
++    return false;
++  }
++  std::copy_n(map.float_bitmap, 4, out);
++  return true;
++}
++
++u32 FindTextureFetches(bool pixel, const u32* ucode, u32 dwords) {
++  if (!ucode || !dwords) {
++    return UINT32_MAX;
++  }
++  Shader shader(pixel ? xenos::ShaderType::kPixel : xenos::ShaderType::kVertex, 0, ucode, dwords);
++  string::StringBuffer disassembly;
++  shader.AnalyzeUcode(disassembly, "");
++  u32 mask = 0;
++  for (const auto& binding : shader.GetTextureBindings()) {
++    mask |= u32(1) << (binding.fetch_constant & 31);
++  }
++  return mask;
++}
++}  // namespace
++
  bool VulkanCommandProcessor::SetupContext() {
++  if (auto& title_renderer = rex::gpu::GetTitleRenderer(); title_renderer.active) {
++    title_renderer.float_constants = &FindFloatConstants;
++    title_renderer.texture_fetches = &FindTextureFetches;
++  }
 +  frame_time_.AttachToThread();
    if (!CommandProcessor::SetupContext()) {
      REXGPU_FAIL(false, "Failed to initialize base command processor context");
    }
-@@ -450,6 +460,20 @@ bool VulkanCommandProcessor::SetupContext() {
+@@ -450,6 +498,20 @@ bool VulkanCommandProcessor::SetupContext() {
            std::max(gpu::GraphicsUploadBufferPool::kDefaultPageSize, static_cast<size_t>(16384)),
            static_cast<size_t>(device_properties.minUniformBufferOffsetAlignment)));
  
@@ -3740,7 +4298,7 @@ index 4b9aaf2..6f70263 100644
    VkShaderStageFlags guest_shader_stages =
        guest_shader_vertex_stages_ | VK_SHADER_STAGE_FRAGMENT_BIT;
    VkDescriptorSetLayoutCreateInfo descriptor_set_layout_create_info;
-@@ -1431,6 +1455,13 @@ bool VulkanCommandProcessor::SetupContext() {
+@@ -1431,6 +1493,13 @@ bool VulkanCommandProcessor::SetupContext() {
    }
  
    occlusion_query_resources_available_ = InitializeOcclusionQueryResources();
@@ -3754,7 +4312,7 @@ index 4b9aaf2..6f70263 100644
  #ifdef REXGLUE_ENABLE_PERF_COUNTERS
    InitializeGPUTiming();
  #endif
-@@ -1446,6 +1477,8 @@ bool VulkanCommandProcessor::SetupContext() {
+@@ -1446,6 +1515,8 @@ bool VulkanCommandProcessor::SetupContext() {
  
  void VulkanCommandProcessor::ShutdownContext() {
    AwaitAllQueueOperationsCompletion();
@@ -3763,7 +4321,16 @@ index 4b9aaf2..6f70263 100644
    InvalidateAllVertexBufferResidency();
    ShutdownOcclusionQueryResources();
  #ifdef REXGLUE_ENABLE_PERF_COUNTERS
-@@ -1610,12 +1643,15 @@ void VulkanCommandProcessor::ShutdownContext() {
+@@ -1491,6 +1562,8 @@ void VulkanCommandProcessor::ShutdownContext() {
+     }
+   }
+   memexport_readback_buffers_.clear();
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, title_readback_buffer_);
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkFreeMemory, device, title_readback_memory_);
+ 
+   resolve_downscale_buffer_size_ = 0;
+   gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
+@@ -1610,12 +1683,15 @@ void VulkanCommandProcessor::ShutdownContext() {
                                               descriptor_set_layout_empty_);
  
    uniform_buffer_pool_.reset();
@@ -3779,7 +4346,7 @@ index 4b9aaf2..6f70263 100644
    for (const auto& command_buffer_pair : command_buffers_submitted_) {
      dfn.vkDestroyCommandPool(device, command_buffer_pair.second.pool, nullptr);
    }
-@@ -1649,6 +1685,11 @@ void VulkanCommandProcessor::ShutdownContext() {
+@@ -1649,6 +1725,11 @@ void VulkanCommandProcessor::ShutdownContext() {
    std::memset(closed_frame_submissions_, 0, sizeof(closed_frame_submissions_));
    frame_completed_ = 0;
    frame_current_ = 1;
@@ -3791,7 +4358,7 @@ index 4b9aaf2..6f70263 100644
    frame_open_ = false;
  
    for (const auto& semaphore : submissions_in_flight_semaphores_) {
-@@ -1679,6 +1720,7 @@ void VulkanCommandProcessor::ShutdownContext() {
+@@ -1679,6 +1760,7 @@ void VulkanCommandProcessor::ShutdownContext() {
    device_lost_ = false;
  
    CommandProcessor::ShutdownContext();
@@ -3799,7 +4366,15 @@ index 4b9aaf2..6f70263 100644
  }
  
  void VulkanCommandProcessor::WriteRegister(u32 index, u32 value) {
-@@ -1850,6 +1892,10 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+@@ -1762,6 +1844,7 @@ void VulkanCommandProcessor::WriteRegistersFromMem(u32 start_index, u32* base, u
+   if (start_index >= std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X) &&
+       end_index <= std::to_underlying(xenos::Register::SHADER_CONSTANT_511_W)) {
+     memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
++    NoteWrittenConstants(GetTitleRenderer().written_constants, start_index, num_registers);
+     if (frame_open_) {
+       u32 first_float_constant =
+           (start_index - std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X)) >> 2;
+@@ -1850,14 +1933,54 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
    vertex_buffers_in_sync_[0] = 0;
    vertex_buffers_in_sync_[1] = 0;
  
@@ -3809,8 +4384,27 @@ index 4b9aaf2..6f70263 100644
 +
    if (!graphics_system_)
      return;
++  if (const auto& title_renderer = rex::gpu::GetTitleRenderer(); title_renderer.active) {
++    FinishPendingMemexport(4);
++    if (title_renderer.swap) {
++      title_renderer.swap(title_swaps_);
++      if (title_swaps_ % 300 == 0) {
++        REXGPU_INFO("Command stream: {} waits on registers and memory, {} ms in 300 frames, longest {:.1f} ms ({:08X}, ref {:08X})",
++                    title_waits_, title_waits_us_ / 1000, title_wait_longest_us_ / 1000.0,
++                    title_wait_address_, title_wait_ref_);
++        title_waits_ = title_waits_us_ = title_wait_longest_us_ = 0;
++      }
++    }
++    ++title_swaps_;
++    // Descriptors and upload pages come back when the frame ends.
++    if (frame_open_ && !EndSubmission(true)) {
++      REXGPU_ERROR("The frame of the title's own renderer could not be ended");
++    }
++    return;
++  }
    gpu::Presenter* presenter = graphics_system_->GetHostPresenter();
-@@ -1858,6 +1904,24 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+   if (!presenter) {
+     REXGPU_ERROR("XELOG_GPU PRESENT: NO PRESENTER");
      return;
    }
  
@@ -3835,7 +4429,7 @@ index 4b9aaf2..6f70263 100644
    // Opens a submission when the swap is the only command in the frame.
    if (!BeginSubmission(true)) {
      REXGPU_ERROR("XELOG_GPU PRESENT: BeginSubmission FAILED");
-@@ -1868,6 +1932,21 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+@@ -1868,6 +1991,21 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
    bool skip_present_due_async_placeholder =
        GetVulkanSettings().async_skip_incomplete_frames.Get() &&
        frame_used_async_placeholder_pipeline_;
@@ -3857,7 +4451,7 @@ index 4b9aaf2..6f70263 100644
    if (skip_present_due_async_placeholder) {
      static bool skipped_incomplete_frame_logged = false;
      if (!skipped_incomplete_frame_logged) {
-@@ -1982,6 +2061,7 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+@@ -1982,6 +2120,7 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
    u32 display_height = std::max(static_cast<u32>(1), video_mode.height);
    TryParsePresentAspect(GetXenosSettings().present_aspect.Get(), display_width, display_height);
  
@@ -3865,7 +4459,7 @@ index 4b9aaf2..6f70263 100644
    presenter->RefreshGuestOutput(
        guest_output_width, guest_output_height, display_width, display_height,
        [this, guest_output_width, guest_output_height, frontbuffer_format, swap_texture_view,
-@@ -2773,9 +2853,11 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
+@@ -2773,9 +2912,11 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
      rendering_info.viewMask = 0;
      rendering_info.colorAttachmentCount = transfer_dest_is_depth ? 0 : 1;
      rendering_info.pColorAttachments = transfer_dest_is_depth ? nullptr : &color_attachment;
@@ -3877,7 +4471,7 @@ index 4b9aaf2..6f70263 100644
    } else {
      VkRenderPassBeginInfo render_pass_begin_info;
      render_pass_begin_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-@@ -2847,7 +2929,8 @@ VkDescriptorSet VulkanCommandProcessor::AllocateSingleTransientDescriptor(
+@@ -2847,7 +2988,8 @@ VkDescriptorSet VulkanCommandProcessor::AllocateSingleTransientDescriptor(
  
  VkDescriptorSetLayout VulkanCommandProcessor::GetTextureDescriptorSetLayout(bool is_vertex,
                                                                              size_t texture_count,
@@ -3887,7 +4481,7 @@ index 4b9aaf2..6f70263 100644
    size_t binding_count = texture_count + sampler_count;
    if (!binding_count) {
      return descriptor_set_layout_empty_;
-@@ -2857,6 +2940,7 @@ VkDescriptorSetLayout VulkanCommandProcessor::GetTextureDescriptorSetLayout(bool
+@@ -2857,6 +2999,7 @@ VkDescriptorSetLayout VulkanCommandProcessor::GetTextureDescriptorSetLayout(bool
    texture_descriptor_set_layout_key.texture_count = static_cast<u32>(texture_count);
    texture_descriptor_set_layout_key.sampler_count = static_cast<u32>(sampler_count);
    texture_descriptor_set_layout_key.is_vertex = static_cast<u32>(is_vertex);
@@ -3895,7 +4489,7 @@ index 4b9aaf2..6f70263 100644
    auto it_existing = descriptor_set_layouts_textures_.find(texture_descriptor_set_layout_key);
    if (it_existing != descriptor_set_layouts_textures_.end()) {
      return it_existing->second;
-@@ -2870,12 +2954,13 @@ VkDescriptorSetLayout VulkanCommandProcessor::GetTextureDescriptorSetLayout(bool
+@@ -2870,12 +3013,13 @@ VkDescriptorSetLayout VulkanCommandProcessor::GetTextureDescriptorSetLayout(bool
    descriptor_set_layout_bindings_.reserve(binding_count);
    VkShaderStageFlags stage_flags =
        is_vertex ? guest_shader_vertex_stages_ : VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -3910,7 +4504,7 @@ index 4b9aaf2..6f70263 100644
      descriptor_set_layout_binding.stageFlags = stage_flags;
    }
    for (size_t i = 0; i < sampler_count; ++i) {
-@@ -2883,7 +2968,7 @@ VkDescriptorSetLayout VulkanCommandProcessor::GetTextureDescriptorSetLayout(bool
+@@ -2883,7 +3027,7 @@ VkDescriptorSetLayout VulkanCommandProcessor::GetTextureDescriptorSetLayout(bool
          descriptor_set_layout_bindings_.emplace_back();
      descriptor_set_layout_binding.binding = static_cast<u32>(texture_count + i);
      descriptor_set_layout_binding.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
@@ -3919,7 +4513,7 @@ index 4b9aaf2..6f70263 100644
      descriptor_set_layout_binding.stageFlags = stage_flags;
    }
    VkDescriptorSetLayoutCreateInfo descriptor_set_layout_create_info;
-@@ -2892,6 +2977,17 @@ VkDescriptorSetLayout VulkanCommandProcessor::GetTextureDescriptorSetLayout(bool
+@@ -2892,6 +3036,17 @@ VkDescriptorSetLayout VulkanCommandProcessor::GetTextureDescriptorSetLayout(bool
    descriptor_set_layout_create_info.flags = 0;
    descriptor_set_layout_create_info.bindingCount = static_cast<u32>(binding_count);
    descriptor_set_layout_create_info.pBindings = descriptor_set_layout_bindings_.data();
@@ -3937,7 +4531,7 @@ index 4b9aaf2..6f70263 100644
    VkDescriptorSetLayout texture_descriptor_set_layout;
    if (dfn.vkCreateDescriptorSetLayout(device, &descriptor_set_layout_create_info, nullptr,
                                        &texture_descriptor_set_layout) != VK_SUCCESS) {
-@@ -2904,10 +3000,11 @@ VkDescriptorSetLayout VulkanCommandProcessor::GetTextureDescriptorSetLayout(bool
+@@ -2904,10 +3059,11 @@ VkDescriptorSetLayout VulkanCommandProcessor::GetTextureDescriptorSetLayout(bool
  
  const VulkanPipelineCache::IPipelineLayoutProvider* VulkanCommandProcessor::GetPipelineLayout(
      size_t texture_count_pixel, size_t sampler_count_pixel, size_t texture_count_vertex,
@@ -3950,7 +4544,7 @@ index 4b9aaf2..6f70263 100644
    pipeline_layout_key.texture_count_vertex = static_cast<u16>(texture_count_vertex);
    pipeline_layout_key.sampler_count_vertex = static_cast<u16>(sampler_count_vertex);
    {
-@@ -2918,7 +3015,7 @@ const VulkanPipelineCache::IPipelineLayoutProvider* VulkanCommandProcessor::GetP
+@@ -2918,7 +3074,7 @@ const VulkanPipelineCache::IPipelineLayoutProvider* VulkanCommandProcessor::GetP
    }
  
    VkDescriptorSetLayout descriptor_set_layout_textures_vertex =
@@ -3959,7 +4553,7 @@ index 4b9aaf2..6f70263 100644
    if (descriptor_set_layout_textures_vertex == VK_NULL_HANDLE) {
      REXGPU_FAIL(nullptr,
                  "Failed to obtain a Vulkan descriptor set layout for {} sampled images "
-@@ -2926,7 +3023,8 @@ const VulkanPipelineCache::IPipelineLayoutProvider* VulkanCommandProcessor::GetP
+@@ -2926,7 +3082,8 @@ const VulkanPipelineCache::IPipelineLayoutProvider* VulkanCommandProcessor::GetP
                  texture_count_vertex, sampler_count_vertex);
    }
    VkDescriptorSetLayout descriptor_set_layout_textures_pixel =
@@ -3969,7 +4563,7 @@ index 4b9aaf2..6f70263 100644
    if (descriptor_set_layout_textures_pixel == VK_NULL_HANDLE) {
      REXGPU_FAIL(nullptr,
                  "Failed to obtain a Vulkan descriptor set layout for {} sampled images "
-@@ -3110,6 +3208,8 @@ void VulkanCommandProcessor::SetScissor(const VkRect2D& scissor) {
+@@ -3110,6 +3267,8 @@ void VulkanCommandProcessor::SetScissor(const VkRect2D& scissor) {
  
  void VulkanCommandProcessor::OnPrimaryBufferEnd() {
    if (GetVulkanSettings().submit_on_primary_buffer_end.Get() && submission_open_ &&
@@ -3978,7 +4572,7 @@ index 4b9aaf2..6f70263 100644
        CanEndSubmissionImmediately()) {
      EndSubmission(false);
    }
-@@ -3121,6 +3221,161 @@ Shader* VulkanCommandProcessor::LoadShader(xenos::ShaderType shader_type,
+@@ -3121,6 +3280,161 @@ Shader* VulkanCommandProcessor::LoadShader(xenos::ShaderType shader_type,
    return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
  }
  
@@ -4140,7 +4734,32 @@ index 4b9aaf2..6f70263 100644
  bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index_count,
                                         IndexBuffer* index_buffer_info, bool major_mode_explicit) {
    const xenos::RegisterFile& regs = *register_file_;
-@@ -3144,6 +3399,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+@@ -3139,11 +3453,32 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+         static_cast<u32>(regs.Get<xenos::reg::RB_MODECONTROL>().edram_mode));
+   };
+ 
++  if (const auto& title_renderer = rex::gpu::GetTitleRenderer(); title_renderer.active) {
++    if (title_renderer.draw_info) {
++      title_renderer.draw_info(title_draw_packet_, static_cast<u32>(prim_type), index_count);
++    }
++    // Only draws that write to memory run here, such as those that move the vertices of characters.
++    const auto exports = [this](Shader* shader) {
++      if (!shader) {
++        return false;
++      }
++      pipeline_cache_->AnalyzeShaderUCode(*static_cast<VulkanShader*>(shader));
++      return shader->GetMemExportEMWritten() != 0;
++    };
++    if (!exports(GetActiveVertexShader()) && !exports(GetActivePixelShader())) {
++      return true;
++    }
++    if (CopyMemoryOnCpu(prim_type, index_count, index_buffer_info != nullptr)) {
++      return true;
++    }
++  }
++
+   xenos::EDRAMMode edram_mode = regs.Get<xenos::reg::RB_MODECONTROL>().edram_mode;
+   if (edram_mode == xenos::EDRAMMode::kCopy) {
      return IssueCopy();
    }
  
@@ -4148,7 +4767,7 @@ index 4b9aaf2..6f70263 100644
    bool surface_pitch_is_zero = regs.Get<xenos::reg::RB_SURFACE_INFO>().surface_pitch == 0;
  
    const gpu::vulkan::VulkanDevice::Properties& device_properties =
-@@ -3208,6 +3464,15 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+@@ -3208,6 +3543,15 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
      }
      draw_state::AddMemExportRanges(regs, *pixel_shader, memexport_ranges_);
    }
@@ -4164,7 +4783,7 @@ index 4b9aaf2..6f70263 100644
    xenos::reg::RB_DEPTHCONTROL normalized_depth_control =
        draw_state::GetNormalizedDepthControl(regs);
  
-@@ -3219,6 +3484,41 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+@@ -3219,6 +3563,41 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
                                       regs.Get<xenos::reg::SQ_CONTEXT_MISC>(), ps_param_gen_pos))
                                : 0;
  
@@ -4206,7 +4825,7 @@ index 4b9aaf2..6f70263 100644
    PrimitiveProcessor::ProcessingResult primitive_processing_result;
    u32 interpolators_flat = 0;
    SPIRVShaderTranslator::Modification vertex_shader_modification;
-@@ -3238,14 +3538,33 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+@@ -3238,14 +3617,33 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
                 draw_state::AreMemExportRangesComplete(regs, *pixel_shader))));
  
    // 2 iterations because awaiting a submission on sampler overflow invalidates earlier updates.
@@ -4243,7 +4862,7 @@ index 4b9aaf2..6f70263 100644
        return draw_fail("primitive_processing");
      }
      if (!primitive_processing_result.host_draw_vertex_count) {
-@@ -3272,11 +3591,30 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+@@ -3272,11 +3670,30 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
      vertex_shader_modification = pipeline_cache_->GetCurrentVertexShaderModification(
          *vertex_shader, primitive_processing_result.host_vertex_shader_type, interpolator_mask,
          ps_param_gen_pos != UINT32_MAX, interpolators_flat != 0);
@@ -4274,7 +4893,7 @@ index 4b9aaf2..6f70263 100644
  
      // Translate the shaders now to obtain the sampler bindings.
      vertex_shader_translation = static_cast<VulkanShader::VulkanTranslation*>(
-@@ -3313,7 +3651,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+@@ -3313,7 +3730,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
              shader_samplers[k];
          if (!i) {
            VulkanTextureCache::SamplerParameters sampler_parameters =
@@ -4287,7 +4906,7 @@ index 4b9aaf2..6f70263 100644
            // Samplers used in this submission are never evicted, so the kept handle is live.
            if (CanReuseSampler(shader_sampler_pair.first, shader_sampler_pair.second,
                                current_samplers_submission_[j], sampler_parameters,
-@@ -3397,7 +3739,14 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+@@ -3397,7 +3818,14 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
                                                  &pipeline_is_placeholder);
    if (pipeline_is_placeholder) {
      REX_PERF_INC("async_placeholder_draws_skipped");
@@ -4303,7 +4922,7 @@ index 4b9aaf2..6f70263 100644
      return true;
    }
    if (pipeline == VK_NULL_HANDLE || pipeline_layout_provider == nullptr) {
-@@ -3504,7 +3853,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+@@ -3504,7 +3932,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
    }
  
    // Uniform buffers and descriptor sets update after binding the pipeline with the new layout.
@@ -4313,7 +4932,7 @@ index 4b9aaf2..6f70263 100644
      return draw_fail("update_bindings");
    }
  
-@@ -3600,19 +3950,44 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+@@ -3600,19 +4029,44 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
      shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
    }
  
@@ -4361,7 +4980,7 @@ index 4b9aaf2..6f70263 100644
      REX_PERF_INC("draw_calls");
      REX_PERF_ADD("vertices_processed", primitive_processing_result.host_draw_vertex_count);
      deferred_command_buffer_.CmdVkDraw(primitive_processing_result.host_draw_vertex_count, 1, 0, 0);
-@@ -3646,11 +4021,13 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+@@ -3646,11 +4100,13 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
          primitive_processing_result.host_index_format == xenos::IndexFormat::kInt16
              ? VK_INDEX_TYPE_UINT16
              : VK_INDEX_TYPE_UINT32);
@@ -4375,19 +4994,308 @@ index 4b9aaf2..6f70263 100644
    // A memexport readback may await the queue, ending the submission, so the draw's scratch
    // buffer must be released first.
    guest_dma_index_scratch_buffer = ScratchBufferAcquisition();
-@@ -3671,7 +4048,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+@@ -3671,7 +4127,27 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
        memexport_total_size += memexport_range.size_bytes;
      }
      if (memexport_total_size) {
 -      if (GetXenosSettings().readback_memexport_fast.Get()) {
-+      if (GetVulkanSettings().late_memexport_readback.Get() &&
++      if (rex::gpu::GetTitleRenderer().active) {
++        if (!QueueMemexportReadback(memexport_total_size)) {
++          IssueDrawMemexportReadbackFullPath(memexport_total_size);
++        }
++        if (!copy_check_.empty()) {
++          FlushPendingMemexport();
++          static u64 checked = 0, wrong = 0;
++          const u8* const now = GetPhysicalForWrite<u8>(physical_memory_, copy_check_address_,
++                                                        static_cast<u32>(copy_check_.size()));
++          const bool same = now && !std::memcmp(now, copy_check_.data(), copy_check_.size());
++          wrong += !same;
++          if (++checked % 500 == 0 || (!same && wrong <= 5)) {
++            REXGPU_INFO("Memory copies checked: {}, different {} ({:08X}+{:X})", checked, wrong,
++                        copy_check_address_, copy_check_.size());
++          }
++          copy_check_.clear();
++        }
++      } else if (GetVulkanSettings().late_memexport_readback.Get() &&
 +          IssueDrawMemexportLateReadback(memexport_total_size)) {
 +        // Reaches guest memory with the submission's completion.
 +      } else if (GetXenosSettings().readback_memexport_fast.Get()) {
          IssueDrawMemexportReadbackFastPath(memexport_total_size);
        } else {
          IssueDrawMemexportReadbackFullPath(memexport_total_size);
-@@ -3763,6 +4143,219 @@ bool VulkanCommandProcessor::IssueDrawMemexportReadbackFullPath(u32 total_size)
+@@ -3682,6 +4158,259 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+   return true;
+ }
+ 
++bool VulkanCommandProcessor::CopyMemoryOnCpu(xenos::PrimitiveType prim_type, u32 index_count,
++                                             bool indexed) {
++  // The Fox Engine moves streamed textures and buffers within its pools with this shader: vertex i is
++  // 64 bytes of fetch constant 95, exported to stream constant 0 at 8 * (i - c1.x) elements of 8 bytes.
++  // Each copy cost a round trip to the GPU, behind the frame it was drawing, and a readback of the
++  // whole pool that the stream constant names (up to 2.8 MB for 8 KB).
++  constexpr u64 kCopyShader = 0xBCDDE750E7A11612;
++  constexpr u32 kFetchConstant = 95, kVertexBytes = 64;
++  // Endianness, format, number type and red-blue swap. What the title has in the bits between them is
++  // left over from something else, and changes with how its code was recompiled: compared with the rest,
++  // every copy went to the GPU from 0.32 on, and draws of the frame before found other textures.
++  constexpr u32 kStreamFormat = 0xF3F07;
++  const Shader* const shader = GetActiveVertexShader();
++  if (!shader || shader->GetUcodeDataHash() != kCopyShader || indexed ||
++      prim_type != xenos::PrimitiveType::kPointList) {
++    return false;
++  }
++  static const bool on = !std::getenv("REX_TEST_GPU_COPIES");
++  if (!on) {
++    return false;
++  }
++  const xenos::RegisterFile& regs = *register_file_;
++  const u32 constants = std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X) +
++                        4 * draw_state::GetHostFloatConstantBase(xenos::ShaderType::kVertex);
++  const auto constant = [&](u32 index, u32 component) {
++    return std::bit_cast<float>(regs[constants + 4 * index + component]);
++  };
++  const xenos::MemExportStream stream = regs.GetMemExportStream(0);
++  const xenos::VertexFetch fetch = regs.GetVertexFetch(kFetchConstant);
++  const float base = constant(1, 0);
++  // The fetch swaps the bytes of 32-bit words and the halves with its swizzle, and the export (8 in
++  // 16, k_16_16_16_16) the bytes of the halves again: the bytes in memory stay in order.
++  const u32 first = static_cast<u32>(regs.Get<i32>(xenos::Register::VGT_INDX_OFFSET));
++  if (!draw_state::IsMemExportStreamWritten(stream) ||
++      (stream.dword_2 & kStreamFormat) != 0x21A01 || fetch.endian != xenos::Endian::k8in32 || constant(255, 0) != 0 ||
++      constant(255, 1) != 1 || constant(255, 2) != 4 || constant(255, 3) != 8 || base < 0 ||
++      base > static_cast<float>(first) || base != std::floor(base)) {
++    static u32 logged = 0;
++    if (logged++ < 20) {
++      REXGPU_WARN("Memory copy left to the GPU: n {} first {} base {} stream {:08X} {:08X} {:08X} {:08X} endian {} c255 {} {} {} {}",
++                  index_count, first, base, stream.dword_0, stream.dword_1, stream.dword_2,
++                  stream.dword_3, static_cast<u32>(fetch.endian), constant(255, 0), constant(255, 1),
++                  constant(255, 2), constant(255, 3));
++    }
++    return false;
++  }
++  const u32 offset = first - static_cast<u32>(base);
++  const u32 source_size = fetch.size << 2;
++  const u32 stream_size = stream.index_count * 8;
++  // Fetches past the end give zeros and exports past it are dropped: not used by the title.
++  if (u64{first} + index_count > source_size / kVertexBytes ||
++      u64{offset} + index_count > stream_size / kVertexBytes) {
++    static u32 logged = 0;
++    if (logged++ < 20) {
++      REXGPU_WARN("Memory copy past its ends: n {} first {} base {} source {:X} stream {:X}", index_count,
++                  first, base, source_size, stream_size);
++    }
++    return false;
++  }
++  if (!index_count) {
++    return true;
++  }
++  const auto start = std::chrono::steady_clock::now();
++  const u32 source = ((fetch.address << 2) + first * kVertexBytes) & kPhysicalAddressMask;
++  const u32 destination = ((stream.base_address << 2) + offset * kVertexBytes) & kPhysicalAddressMask;
++  const u32 size = index_count * kVertexBytes;
++  if (HasPendingMemexport()) {  // an export of another shader, which may be what is copied
++    FinishPendingMemexport(7);
++  }
++  const u8* const from = GetPhysicalForWrite<u8>(physical_memory_, source, size);
++  u8* const to = GetPhysicalForWriteback(physical_memory_, primitive_processor_.get(), destination, size);
++  if (!from || !to) {
++    return false;
++  }
++  if (static const bool verify = std::getenv("REX_TEST_VERIFY_COPIES") != nullptr; verify) {
++    if (copy_check_.empty()) {
++      copy_check_.assign(from, from + size);
++      copy_check_address_ = destination;
++    }
++    return false;  // the GPU does it, and what it wrote is compared
++  }
++  const auto& title_renderer = rex::gpu::GetTitleRenderer();
++  if (title_renderer.memory_copy_begin) {
++    title_renderer.memory_copy_begin(destination, size);
++  }
++  std::memmove(to, from, size);
++  shared_memory_->RangeWrittenByCommandProcessor(destination, size);
++  if (title_renderer.memory_copy_end) {
++    title_renderer.memory_copy_end(destination, size);
++  } else if (title_renderer.memexport_written) {
++    title_renderer.memexport_written(destination, size);
++  }
++  static u64 copies = 0, bytes = 0, total_us = 0;
++  total_us += static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
++                                   std::chrono::steady_clock::now() - start)
++                                   .count());
++  bytes += size;
++  if (++copies % 1000 == 0) {
++    REXGPU_INFO("Title renderer: {} memory copies done on the CPU, {} MB, {} ms", copies, bytes >> 20, total_us / 1000);
++  }
++  return true;
++}
++
++bool VulkanCommandProcessor::QueueMemexportReadback(u32 total_size) {
++  constexpr u32 kSize = 16u << 20;
++  if (total_size > kSize) {
++    return false;
++  }
++  if (title_readback_used_ + title_late_size_ + total_size > kSize) {
++    title_flush_reason_ = 6;
++    FlushPendingMemexport();
++    // The wait ended the submission. What is recorded without a new one is dropped with it: the copy
++    // below was, and what was left in the buffer landed in the title's texture sheet instead.
++    if (!BeginSubmission(false)) {
++      return false;
++    }
++  }
++  const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
++  const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
++  const VkDevice device = vulkan_device->GetDevice();
++  if (title_readback_buffer_ == VK_NULL_HANDLE) {
++    if (!gpu::vulkan::objects::CreateDedicatedAllocationBuffer(
++            vulkan_device, kSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++            gpu::vulkan::objects::MemoryPurpose::kReadback, title_readback_buffer_,
++            title_readback_memory_, &title_readback_memory_type_, &title_readback_memory_size_)) {
++      title_readback_buffer_ = VK_NULL_HANDLE;
++      return false;
++    }
++    if (dfn.vkMapMemory(device, title_readback_memory_, 0, VK_WHOLE_SIZE, 0,
++                        &title_readback_mapping_) != VK_SUCCESS) {
++      dfn.vkDestroyBuffer(device, title_readback_buffer_, nullptr);
++      dfn.vkFreeMemory(device, title_readback_memory_, nullptr);
++      title_readback_buffer_ = VK_NULL_HANDLE;
++      title_readback_memory_ = VK_NULL_HANDLE;
++      return false;
++    }
++  }
++  const auto& title_renderer = rex::gpu::GetTitleRenderer();
++  bool reading = false;
++  for (const draw_state::MemExportRange& range : memexport_ranges_) {
++    // A tile of a large sheet of streamed textures, of which every draw names the whole: one copy, once
++    // the draws before the wait are done. Smaller ones are vertices, which each draw may write anew.
++    if (range.size_bytes >= kTitleLateRange) {
++      if (std::ranges::none_of(title_late_ranges_, [&](const draw_state::MemExportRange& late) {
++            return late.base_address_dwords == range.base_address_dwords &&
++                   late.size_bytes == range.size_bytes;
++          })) {
++        title_late_ranges_.push_back(range);
++        title_late_size_ += range.size_bytes;
++      }
++      continue;
++    }
++    if (!std::exchange(reading, true)) {
++      shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
++      SubmitBarriers(true);
++    }
++    VkBufferCopy region = {};
++    region.srcOffset = range.base_address_dwords << 2;
++    region.dstOffset = title_readback_used_;
++    region.size = range.size_bytes;
++    deferred_command_buffer_.CmdVkCopyBuffer(shared_memory_->GetBuffer(), title_readback_buffer_, 1,
++                                             &region);
++    title_readback_used_ += range.size_bytes;
++    title_readback_ranges_.push_back(range);
++    if (title_renderer.memexport_queued) {
++      title_renderer.memexport_queued(range.base_address_dwords << 2, range.size_bytes);
++    }
++  }
++  return true;
++}
++
++void VulkanCommandProcessor::FlushPendingMemexport() {
++  if (!HasPendingMemexport()) {
++    return;
++  }
++  if (!title_late_ranges_.empty()) {
++    if (!BeginSubmission(false)) {
++      return;
++    }
++    shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
++    SubmitBarriers(true);
++    const auto& queued = rex::gpu::GetTitleRenderer().memexport_queued;
++    for (const draw_state::MemExportRange& range : title_late_ranges_) {
++      VkBufferCopy region = {};
++      region.srcOffset = range.base_address_dwords << 2;
++      region.dstOffset = title_readback_used_;
++      region.size = range.size_bytes;
++      deferred_command_buffer_.CmdVkCopyBuffer(shared_memory_->GetBuffer(), title_readback_buffer_,
++                                               1, &region);
++      title_readback_used_ += range.size_bytes;
++      title_readback_ranges_.push_back(range);
++      if (queued) {
++        queued(range.base_address_dwords << 2, range.size_bytes);
++      }
++    }
++    title_late_ranges_.clear();
++    title_late_size_ = 0;
++  }
++  const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
++  const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
++  PushBufferMemoryBarrier(title_readback_buffer_, 0, title_readback_used_,
++                          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
++                          VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
++  std::vector<draw_state::MemExportRange> ranges;
++  ranges.swap(title_readback_ranges_);
++  const u32 used = std::exchange(title_readback_used_, 0);
++  const auto start = std::chrono::steady_clock::now();
++  if (!AwaitAllQueueOperationsCompletion()) {
++    REXGPU_ERROR("The memory writes of the title's draws did not complete");
++    return;
++  }
++  static u64 flushes = 0, copied = 0, total_us = 0;
++  static std::map<u32, u32> reasons;  // 1 idle, 2 register or memory wait, 3 draw, 4 swap, 5 held fences, 6 buffer full, 100+ packet
++  ++reasons[title_flush_reason_];
++  total_us += static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
++                                   std::chrono::steady_clock::now() - start)
++                                   .count());
++  copied += ranges.size();
++  if (++flushes % 2000 == 0 || copied >= 2000) {
++    std::string why;
++    for (const auto& [reason, n] : reasons) {
++      why += std::format(" {:X}:{}", reason, n);
++    }
++    reasons.clear();
++    REXGPU_INFO("Title renderer: {} waits for {} memory writes of draws took {} ms (for{})",
++                std::exchange(flushes, 0), copied, total_us / 1000, why);
++    copied = total_us = 0;
++  }
++  if (!(vulkan_device->GetMemoryTypes().host_coherent &
++        (static_cast<u32>(1) << title_readback_memory_type_))) {
++    VkMappedMemoryRange range = {};
++    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
++    range.memory = title_readback_memory_;
++    range.size = std::min(rex::RoundUpNonZero(static_cast<VkDeviceSize>(used),
++                                              vulkan_device->GetProperties().nonCoherentAtomSize),
++                          title_readback_memory_size_);
++    dfn.vkInvalidateMappedMemoryRanges(vulkan_device->GetDevice(), 1, &range);
++  }
++  const auto& title_renderer = rex::gpu::GetTitleRenderer();
++  const u8* bytes = static_cast<const u8*>(title_readback_mapping_);
++  for (const draw_state::MemExportRange& range : ranges) {
++    if (u8* destination =
++            GetPhysicalForWriteback(physical_memory_, primitive_processor_.get(),
++                                    range.base_address_dwords << 2, range.size_bytes)) {
++      std::memcpy(destination, bytes, range.size_bytes);
++    }
++    if (title_renderer.memexport_written) {
++      title_renderer.memexport_written(range.base_address_dwords << 2, range.size_bytes);
++    }
++    bytes += range.size_bytes;
++  }
++}
++
+ bool VulkanCommandProcessor::IssueDrawMemexportReadbackFullPath(u32 total_size) {
+   if (!total_size || memexport_ranges_.empty()) {
+     return true;
+@@ -3754,6 +4483,11 @@ bool VulkanCommandProcessor::IssueDrawMemexportReadbackFullPath(u32 total_size)
+             physical_memory_, primitive_processor_.get(), memexport_range.base_address_dwords << 2,
+             memexport_range.size_bytes)) {
+       std::memcpy(memexport_destination, readback_bytes, memexport_range.size_bytes);
++      if (const auto& title_renderer = rex::gpu::GetTitleRenderer();
++          title_renderer.active && title_renderer.memexport_written) {
++        title_renderer.memexport_written(memexport_range.base_address_dwords << 2,
++                                         memexport_range.size_bytes);
++      }
+     }
+     readback_bytes += memexport_range.size_bytes;
+   }
+@@ -3763,6 +4497,222 @@ bool VulkanCommandProcessor::IssueDrawMemexportReadbackFullPath(u32 total_size)
    return true;
  }
  
@@ -4569,6 +5477,9 @@ index 4b9aaf2..6f70263 100644
 +                                        destination + at);
 +      at += length;
 +    }
++    if (const auto& title_renderer = rex::gpu::GetTitleRenderer(); title_renderer.memory_copy_end) {
++      title_renderer.memory_copy_end(range.start, range.length);
++    }
 +  }
 +  readback.ranges.clear();
 +  readback.used = 0;
@@ -4607,7 +5518,7 @@ index 4b9aaf2..6f70263 100644
  bool VulkanCommandProcessor::IssueDrawMemexportReadbackFastPath(u32 total_size) {
    if (!total_size || memexport_ranges_.empty()) {
      return true;
-@@ -3911,6 +4504,19 @@ bool VulkanCommandProcessor::IssueCopy() {
+@@ -3911,6 +4861,19 @@ bool VulkanCommandProcessor::IssueCopy() {
    if (!BeginSubmission(true)) {
      return false;
    }
@@ -4627,7 +5538,17 @@ index 4b9aaf2..6f70263 100644
    struct DebugMarkerScope {
      VulkanCommandProcessor& processor;
      ~DebugMarkerScope() { processor.PopDebugMarker(); }
-@@ -4604,6 +5210,7 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(u64 await_submiss
+@@ -4210,6 +5173,9 @@ bool VulkanCommandProcessor::IssueCopyReadbackResolvePath() {
+                                               written_address, written_length);
+     if (destination) {
+       std::memcpy(destination, readback.mapped_data[read_index], written_length);
++      if (const auto& title_renderer = rex::gpu::GetTitleRenderer(); title_renderer.memory_copy_end) {
++        title_renderer.memory_copy_end(written_address, written_length);
++      }
+     }
+   }
+   return true;
+@@ -4604,6 +5570,7 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(u64 await_submiss
  #endif
      {
        REX_PROFILE_SCOPE("Wait for the GPU");
@@ -4635,7 +5556,7 @@ index 4b9aaf2..6f70263 100644
        while (fences_awaited < fences_to_await) {
          const u32 chunk_size =
              static_cast<u32>(std::min(kFenceWaitChunkSize, fences_to_await - fences_awaited));
-@@ -4683,6 +5290,9 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(u64 await_submiss
+@@ -4683,6 +5650,9 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(u64 await_submiss
      command_buffers_submitted_.pop_front();
    }
  
@@ -4645,7 +5566,7 @@ index 4b9aaf2..6f70263 100644
    shared_memory_->CompletedSubmissionUpdated();
  
    primitive_processor_->CompletedSubmissionUpdated();
-@@ -4769,9 +5379,12 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+@@ -4769,9 +5739,12 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
  
    if (!submission_open_) {
      submission_open_ = true;
@@ -4658,7 +5579,7 @@ index 4b9aaf2..6f70263 100644
  #ifdef REXGLUE_ENABLE_PROFILING
      deferred_command_buffer_.GetProfileZones().BeginSubmission(gpu_profile_zones_->IsConnected());
  #endif
-@@ -4825,6 +5438,8 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+@@ -4825,6 +5798,8 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
  
      // Pool pages are reclaimed per frame because small submissions may reuse them.
      uniform_buffer_pool_->Reclaim(frame_completed_);
@@ -4667,7 +5588,7 @@ index 4b9aaf2..6f70263 100644
      while (!single_transient_descriptors_used_.empty()) {
        const UsedSingleTransientDescriptor& used_transient_descriptor =
            single_transient_descriptors_used_.front();
-@@ -4945,6 +5560,8 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+@@ -4945,6 +5920,8 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
  
      EndRenderPass();
  
@@ -4676,7 +5597,7 @@ index 4b9aaf2..6f70263 100644
      // The query began outside a render pass, so it must end outside one.
      if (active_occlusion_query_.valid && occlusion_query_pool_ != VK_NULL_HANDLE) {
        deferred_command_buffer_.CmdVkEndQuery(occlusion_query_pool_,
-@@ -4961,6 +5578,8 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+@@ -4961,6 +5938,8 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
      shared_memory_->EndSubmission();
  
      uniform_buffer_pool_->FlushWrites();
@@ -4685,7 +5606,7 @@ index 4b9aaf2..6f70263 100644
  
      if (!sparse_memory_binds_.empty()) {
        sparse_buffer_bind_infos_temp_.clear();
-@@ -5040,7 +5659,15 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+@@ -5040,7 +6019,15 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
                                          deferred_command_buffer_.GetProfileZones().GetZoneCount(),
                                          &kSubmissionLocation);
  #endif
@@ -4702,7 +5623,7 @@ index 4b9aaf2..6f70263 100644
  #ifdef REXGLUE_ENABLE_PROFILING
      gpu_profile_zones_->EndSubmission();
  #endif
-@@ -5077,6 +5704,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+@@ -5077,6 +6064,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
      }
      VkResult submit_result;
      {
@@ -4710,7 +5631,7 @@ index 4b9aaf2..6f70263 100644
        gpu::vulkan::VulkanDevice::Queue::Acquisition queue_acquisition =
            vulkan_device->AcquireQueue(vulkan_device->GetQueueFamilyGraphicsCompute(), 0);
        submit_result = dfn.vkQueueSubmit(queue_acquisition.GetQueue(), 1, &submit_info, fence);
-@@ -5117,6 +5745,14 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+@@ -5117,6 +6105,14 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
      frame_open_ = false;
      // The frame's last submission is the one that ended.
      closed_frame_submissions_[(frame_current_++) % kMaxFramesInFlight] = GetCurrentSubmission() - 1;
@@ -4725,7 +5646,7 @@ index 4b9aaf2..6f70263 100644
  
      if (cache_clear_requested_ && AwaitAllQueueOperationsCompletion()) {
        cache_clear_requested_ = false;
-@@ -5140,6 +5776,8 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+@@ -5140,6 +6136,8 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
        ClearTransientDescriptorPools();
  
        uniform_buffer_pool_->ClearCache();
@@ -4734,7 +5655,7 @@ index 4b9aaf2..6f70263 100644
  
        texture_cache_->ClearCache();
  
-@@ -5730,13 +6368,19 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
+@@ -5730,13 +6728,19 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
             primitive_processing_result.line_loop_closing_index;
    system_constants_.line_loop_closing_index = primitive_processing_result.line_loop_closing_index;
  
@@ -4760,7 +5681,7 @@ index 4b9aaf2..6f70263 100644
  
    // The shader knows only the total plane count, so used user clip planes pack tightly.
    if (!pa_cl_clip_cntl.clip_disable) {
-@@ -5992,14 +6636,206 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
+@@ -5992,14 +6996,206 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
    }
  }
  
@@ -4968,7 +5889,7 @@ index 4b9aaf2..6f70263 100644
    // The float constant base addresses and ranges are hardcoded, none differ on the console.
    REX_ASSERT(regs[std::to_underlying(xenos::Register::SQ_VS_CONST)] == 0x000FF000 ||
               regs[std::to_underlying(xenos::Register::SQ_VS_CONST)] == 0x00000000);
-@@ -6036,10 +6872,71 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+@@ -6036,10 +7232,71 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
      std::memset(current_float_constant_map_pixel_, 0, sizeof(current_float_constant_map_pixel_));
    }
  
@@ -5040,7 +5961,7 @@ index 4b9aaf2..6f70263 100644
      size_t uniform_buffer_alignment =
          static_cast<size_t>(vulkan_device->GetProperties().minUniformBufferOffsetAlignment);
      // The descriptors hold the page and the size, the offset is given at bind time.
-@@ -6061,153 +6958,213 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+@@ -6061,153 +7318,213 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
      };
      if (!(current_constant_buffers_up_to_date_ &
            (UINT32_C(1) << SPIRVShaderTranslator::kConstantBufferSystem))) {
@@ -5379,7 +6300,7 @@ index 4b9aaf2..6f70263 100644
    if (has_vertex_textures &&
        !kept_texture_descriptors_[0].Matches(
            texture_count_vertex, sampler_count_vertex,
-@@ -6282,7 +7239,7 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+@@ -6282,7 +7599,7 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
          write_descriptor_sets.data() + write_descriptor_set_count;
      u32 texture_descriptor_set_write_count = WriteTransientTextureBindings(
          true, texture_count_vertex, sampler_count_vertex,
@@ -5388,7 +6309,7 @@ index 4b9aaf2..6f70263 100644
          descriptor_write_image_info_.data() + vertex_texture_image_info_offset,
          descriptor_write_image_info_.data() + vertex_sampler_image_info_offset, write_textures);
      if (!texture_descriptor_set_write_count) {
-@@ -6298,7 +7255,7 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+@@ -6298,7 +7615,7 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
          write_descriptor_sets.data() + write_descriptor_set_count;
      u32 texture_descriptor_set_write_count = WriteTransientTextureBindings(
          false, texture_count_pixel, sampler_count_pixel,
@@ -5397,7 +6318,7 @@ index 4b9aaf2..6f70263 100644
          descriptor_write_image_info_.data() + pixel_texture_image_info_offset,
          descriptor_write_image_info_.data() + pixel_sampler_image_info_offset, write_textures);
      if (!texture_descriptor_set_write_count) {
-@@ -6360,19 +7317,15 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+@@ -6360,19 +7677,15 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
    return true;
  }
  
@@ -5422,7 +6343,7 @@ index 4b9aaf2..6f70263 100644
    VkDescriptorSet texture_descriptor_set;
    auto textures_free_it =
        texture_transient_descriptor_sets_free_.find(texture_descriptor_set_layout_key);
-@@ -6387,19 +7340,19 @@ u32 VulkanCommandProcessor::WriteTransientTextureBindings(
+@@ -6387,19 +7700,19 @@ u32 VulkanCommandProcessor::WriteTransientTextureBindings(
        VkDescriptorPoolSize& texture_descriptor_count =
            texture_descriptor_counts[texture_descriptor_counts_count++];
        texture_descriptor_count.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
@@ -5445,7 +6366,7 @@ index 4b9aaf2..6f70263 100644
      }
    }
    UsedTextureTransientDescriptorSet& used_texture_descriptor_set =
-@@ -6408,6 +7361,55 @@ u32 VulkanCommandProcessor::WriteTransientTextureBindings(
+@@ -6408,6 +7721,55 @@ u32 VulkanCommandProcessor::WriteTransientTextureBindings(
    used_texture_descriptor_set.layout = texture_descriptor_set_layout_key;
    used_texture_descriptor_set.set = texture_descriptor_set;
    REX_PERF_INC("texture_descriptor_sets_written");
@@ -5502,7 +6423,7 @@ index 4b9aaf2..6f70263 100644
    if (texture_count) {
      VkWriteDescriptorSet& descriptor_set_write =
 diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
-index 10e5078..cdacb05 100644
+index 10e5078..e9997d3 100644
 --- a/src/gpu/xenos/vulkan/command_processor.h
 +++ b/src/gpu/xenos/vulkan/command_processor.h
 @@ -11,24 +11,32 @@
@@ -5587,7 +6508,33 @@ index 10e5078..cdacb05 100644
        u16 texture_count_vertex;
        u16 sampler_count_vertex;
      };
-@@ -535,7 +552,22 @@ class VulkanCommandProcessor : public CommandProcessor {
+@@ -463,6 +480,25 @@ class VulkanCommandProcessor : public CommandProcessor {
+   void ClearTransientDescriptorPools();
+   bool IssueCopyReadbackResolvePath();
+   bool IssueDrawMemexportReadbackFullPath(u32 total_size);
++  /** For a title that draws its own frames. One wait for the writes of a run of draws. */
++  bool QueueMemexportReadback(u32 total_size);
++  void FlushPendingMemexport() override;
++  /** Runs a title's memory copy, a draw of points whose vertex shader exports what it fetches, on the CPU. */
++  bool CopyMemoryOnCpu(xenos::PrimitiveType prim_type, u32 index_count, bool indexed);
++  bool HasPendingMemexport() const override { return !title_readback_ranges_.empty() || !title_late_ranges_.empty(); }
++  VkBuffer title_readback_buffer_ = VK_NULL_HANDLE;
++  VkDeviceMemory title_readback_memory_ = VK_NULL_HANDLE;
++  void* title_readback_mapping_ = nullptr;
++  u32 title_readback_memory_type_ = 0;
++  VkDeviceSize title_readback_memory_size_ = 0;
++  u32 title_readback_used_ = 0;
++  std::vector<u8> copy_check_;  // REX_TEST_VERIFY_COPIES
++  u32 copy_check_address_ = 0;
++  std::vector<draw_state::MemExportRange> title_readback_ranges_;
++  static constexpr u32 kTitleLateRange = 512u << 10;
++  std::vector<draw_state::MemExportRange> title_late_ranges_;  // copied when it waits
++  u32 title_late_size_ = 0;
++  u64 title_swaps_ = 0;
+   bool IssueDrawMemexportReadbackFastPath(u32 total_size);
+ 
+   void SplitPendingBarrier();
+@@ -535,7 +571,22 @@ class VulkanCommandProcessor : public CommandProcessor {
        bool shader_32bit_index_dma, u32 compute_memexport_vertex_count,
        const draw_state::HostViewport& viewport_info, u32 used_texture_mask,
        xenos::reg::RB_DEPTHCONTROL normalized_depth_control, u32 normalized_color_mask);
@@ -5611,7 +6558,7 @@ index 10e5078..cdacb05 100644
    /**
     * Allocates a descriptor set and fills one or two VkWriteDescriptorSet entries for images and
     * samplers.
-@@ -548,6 +580,9 @@ class VulkanCommandProcessor : public CommandProcessor {
+@@ -548,6 +599,9 @@ class VulkanCommandProcessor : public CommandProcessor {
                                      const VkDescriptorImageInfo* texture_image_info,
                                      const VkDescriptorImageInfo* sampler_image_info,
                                      VkWriteDescriptorSet* descriptor_set_writes_out);
@@ -5621,7 +6568,7 @@ index 10e5078..cdacb05 100644
  
    bool device_lost_ = false;
  
-@@ -570,6 +605,14 @@ class VulkanCommandProcessor : public CommandProcessor {
+@@ -570,6 +624,14 @@ class VulkanCommandProcessor : public CommandProcessor {
    static constexpr u32 kMaxFramesInFlight = 3;
    bool frame_open_ = false;
    bool frame_used_async_placeholder_pipeline_ = false;
@@ -5636,7 +6583,7 @@ index 10e5078..cdacb05 100644
    u64 frame_current_ = 1;
  
    /**
-@@ -593,6 +636,7 @@ class VulkanCommandProcessor : public CommandProcessor {
+@@ -593,6 +655,7 @@ class VulkanCommandProcessor : public CommandProcessor {
    std::vector<CommandBuffer> command_buffers_writable_;
    std::deque<std::pair<u64, CommandBuffer>> command_buffers_submitted_;
    DeferredCommandBuffer deferred_command_buffer_;
@@ -5644,7 +6591,7 @@ index 10e5078..cdacb05 100644
  
    std::vector<VkSparseMemoryBind> sparse_memory_binds_;
    std::vector<SparseBufferBind> sparse_buffer_binds_;
-@@ -643,6 +687,91 @@ class VulkanCommandProcessor : public CommandProcessor {
+@@ -643,6 +706,91 @@ class VulkanCommandProcessor : public CommandProcessor {
  
    std::unique_ptr<VulkanPrimitiveProcessor> primitive_processor_;
  
@@ -5736,7 +6683,7 @@ index 10e5078..cdacb05 100644
    std::unique_ptr<VulkanRenderTargetCache> render_target_cache_;
  
    std::unique_ptr<VulkanPipelineCache> pipeline_cache_;
-@@ -765,6 +894,75 @@ class VulkanCommandProcessor : public CommandProcessor {
+@@ -765,6 +913,75 @@ class VulkanCommandProcessor : public CommandProcessor {
    std::unordered_map<u64, ReadbackBuffer> readback_buffers_;
    std::unordered_map<u64, ReadbackBuffer> memexport_readback_buffers_;
  
@@ -7570,6 +8517,286 @@ index b1e710b..9dc0c40 100644
    if (!SDL_RumbleGamepad(controller->sdl, vibration.left_motor, vibration.right_motor,
                           kRumbleDurationMs)) {
      return Err(ErrorCategory::kPlatform, "the pad refused the vibration");
+diff --git a/src/kernel/CMakeLists.txt b/src/kernel/CMakeLists.txt
+index fbd6a76..e686ec9 100644
+--- a/src/kernel/CMakeLists.txt
++++ b/src/kernel/CMakeLists.txt
+@@ -96,6 +96,7 @@ set(REXKERNEL_SOURCES
+     title_state.cpp
+     thread_state.cpp
+     kernel_thread.cpp
++    wait_profile.cpp
+     thread_registry.cpp
+     ppc_hooks.cpp
+     guest_stack.cpp
+diff --git a/src/kernel/kernel_thread.cpp b/src/kernel/kernel_thread.cpp
+index 97f9826..9ffb343 100644
+--- a/src/kernel/kernel_thread.cpp
++++ b/src/kernel/kernel_thread.cpp
+@@ -39,6 +39,7 @@
+ #include <rex/platform/sync.h>
+ #include <rex/ppc/vec128.h>
+ #include <rex/utility.h>
++#include <rex/kernel/wait_profile.h>
+ #include <rex/kernel/title_runtime.h>
+ #include <rex/kernel/runtime_settings.h>
+ #include "kernel/delay_observer.h"
+@@ -1105,6 +1106,7 @@ X_STATUS KernelThread::Delay([[maybe_unused]] u32 processor_mode, u32 alertable,
+   const auto duration = DelayFromTicks(static_cast<i64>(interval));
+   CheckStop();
+   WriteKernelTime();
++  const WaitProfileScope profile(static_cast<u32>(duration.count()));
+   if (alertable) {
+     ObserveDelay(duration, true);
+     auto result = rex::platform::AlertableSleep(duration);
+@@ -1123,7 +1125,7 @@ X_STATUS KernelThread::Delay([[maybe_unused]] u32 processor_mode, u32 alertable,
+       if (priority_ < 0) {
+         rex::platform::SleepFor(std::chrono::microseconds(100));
+       } else {
+-        rex::platform::MaybeYield();
++        rex::platform::YieldInLoop();
+       }
+     } else {
+       rex::platform::MaybeYield();
+diff --git a/src/kernel/object/object.cpp b/src/kernel/object/object.cpp
+index de1f90e..c872235 100644
+--- a/src/kernel/object/object.cpp
++++ b/src/kernel/object/object.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <rex/kernel/wait_profile.h>
+ #include <rex/kernel/object/object.h>
+ 
+ #include <algorithm>
+@@ -250,6 +251,7 @@ X_STATUS Wait(TitleRuntime& runtime, const ObjectPin& object, [[maybe_unused]] u
+   const auto timeout = TimeoutOf(opt_timeout);
+   KernelThread::CheckStop();
+   KernelThread::WriteKernelTime();
++  const WaitProfileScope profile(static_cast<u32>(reinterpret_cast<uintptr_t>(target.handle)));
+   auto result = WaitGuest(
+       alertable, timeout,
+       [&](std::chrono::milliseconds left) {
+@@ -318,6 +320,7 @@ X_STATUS WaitMultiple(TitleRuntime& runtime, std::span<const ObjectPin> objects,
+   const auto timeout = TimeoutOf(opt_timeout);
+   KernelThread::CheckStop();
+   KernelThread::WriteKernelTime();
++  const WaitProfileScope profile(0xFFFFFFFF);
+   if (wait_type) {
+     std::pair<rex::platform::WaitResult, size_t> result{rex::platform::WaitResult::kSuccess,
+                                                         idle_index};
+diff --git a/src/kernel/wait_profile.cpp b/src/kernel/wait_profile.cpp
+new file mode 100644
+index 0000000..cf0057a
+--- /dev/null
++++ b/src/kernel/wait_profile.cpp
+@@ -0,0 +1,205 @@
++#include <rex/kernel/wait_profile.h>
++
++#include <pthread.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <array>
++#include <cstdio>
++#include <bit>
++#include <format>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <vector>
++
++#include <rex/kernel/object/kernel_thread.h>
++#include <rex/kernel/thread_state.h>
++#include <rex/kernel/title_runtime.h>
++#include <rex/logging/log_category.h>
++#include <rex/ppc/context.h>
++#include "kernel/categories.h"
++#include "kernel/title_state.h"
++#include "kernel/kernel.h"
++
++namespace rex::kernel {
++namespace {
++
++constexpr size_t kDepth = 5;
++struct Site {
++  std::array<u32, kDepth> callers{};
++  u32 object = 0;
++  u32 count = 0;
++  u32 us = 0;
++  u32 longest = 0;
++};
++struct ThreadWaits {
++  std::mutex mutex;
++  std::string name;
++  clockid_t clock{};
++  u64 cpu_ns = 0;
++  int id = 0;
++  u64 queued_ns = 0;
++  bool gone = false;
++  std::vector<Site> sites;
++};
++
++std::mutex& ListMutex() {
++  static std::mutex mutex;
++  return mutex;
++}
++std::vector<std::shared_ptr<ThreadWaits>>& List() {
++  static auto* list = new std::vector<std::shared_ptr<ThreadWaits>>;
++  return *list;
++}
++
++u64 CpuTime(clockid_t clock) {
++  timespec t{};
++  return clock_gettime(clock, &t) == 0 ? u64(t.tv_sec) * 1000000000 + u64(t.tv_nsec) : 0;
++}
++
++/** How long the thread was ready to run and had no core, since it started. */
++u64 QueuedTime(int id) {
++  char path[64];
++  std::snprintf(path, sizeof(path), "/proc/self/task/%d/schedstat", id);
++  unsigned long long ran = 0, queued = 0;
++  if (FILE* file = std::fopen(path, "r")) {
++    if (std::fscanf(file, "%llu %llu", &ran, &queued) != 2) {
++      queued = 0;
++    }
++    std::fclose(file);
++  }
++  return queued;
++}
++
++struct Registration {
++  std::shared_ptr<ThreadWaits> waits = std::make_shared<ThreadWaits>();
++  Registration() {
++    if (KernelThread* thread = KernelThread::GetCallingThread()) {
++      waits->name = thread->GetName();
++    }
++    pthread_getcpuclockid(pthread_self(), &waits->clock);
++    waits->cpu_ns = CpuTime(waits->clock);
++    waits->id = gettid();
++    waits->queued_ns = QueuedTime(waits->id);
++    std::lock_guard lock(ListMutex());
++    List().push_back(waits);
++  }
++  ~Registration() {
++    std::lock_guard lock(waits->mutex);
++    waits->gone = true;
++  }
++};
++
++u32 Load(u8* base, u32 address) {
++  return std::byteswap(*reinterpret_cast<const u32*>(base + address));
++}
++
++}  // namespace
++
++WaitProfileScope::~WaitProfileScope() {
++  const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
++                      std::chrono::steady_clock::now() - start_)
++                      .count();
++  if (us < 20) {
++    return;
++  }
++  KernelThread* thread = KernelThread::GetCallingThread();
++  if (!thread || !thread->GetThreadState()) {
++    return;
++  }
++  thread_local Registration registration;
++  const ::PPCContext* context = thread->GetThreadState()->GetContext();
++  Site site;
++  site.object = object_;
++  site.callers[0] = static_cast<u32>(context->lr);
++  // A function keeps its return address 8 bytes below the frame of its caller.
++  u8* const base = kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual<u8*>(0u);
++  const u32 stack = context->r1.u32;
++  u32 frame = stack;
++  for (size_t i = 1; i < kDepth; ++i) {
++    const u32 next = Load(base, frame);
++    if (next <= frame || next - stack > 0x40000 || (next & 7)) {
++      break;
++    }
++    site.callers[i] = Load(base, next - 8);
++    frame = next;
++  }
++  ThreadWaits& waits = *registration.waits;
++  std::lock_guard lock(waits.mutex);
++  Site* found = nullptr;
++  for (Site& other : waits.sites) {
++    if (other.object == site.object && other.callers == site.callers) {
++      found = &other;
++      break;
++    }
++  }
++  if (!found) {
++    if (waits.sites.size() >= 64) {
++      return;
++    }
++    found = &waits.sites.emplace_back(site);
++  }
++  ++found->count;
++  found->us += static_cast<u32>(us);
++  found->longest = std::max(found->longest, static_cast<u32>(us));
++}
++
++void LogWaitProfile(u32 frames) {
++  static auto last = std::chrono::steady_clock::now();
++  const auto now = std::chrono::steady_clock::now();
++  const double wall = std::chrono::duration<double, std::milli>(now - last).count();
++  last = now;
++  std::vector<std::shared_ptr<ThreadWaits>> threads;
++  {
++    std::lock_guard lock(ListMutex());
++    std::erase_if(List(), [](const auto& waits) {
++      std::lock_guard own(waits->mutex);
++      return waits->gone;
++    });
++    threads = List();
++  }
++  if (!frames) {
++    return;
++  }
++  for (const auto& waits : threads) {
++    std::vector<Site> sites;
++    double cpu = 0, queued = 0;
++    {
++      std::lock_guard lock(waits->mutex);
++      if (waits->gone) {
++        continue;
++      }
++      sites.swap(waits->sites);
++      const u64 cpu_now = CpuTime(waits->clock);
++      cpu = double(cpu_now - waits->cpu_ns) / 1e6;
++      waits->cpu_ns = cpu_now;
++      const u64 queued_now = QueuedTime(waits->id);
++      queued = double(queued_now - waits->queued_ns) / 1e6;
++      waits->queued_ns = queued_now;
++    }
++    if (cpu < wall * 0.08) {
++      continue;
++    }
++    double waited = 0;
++    for (const Site& site : sites) {
++      waited += site.us / 1000.0;
++    }
++    std::sort(sites.begin(), sites.end(),
++              [](const Site& a, const Site& b) { return a.us > b.us; });
++    std::string text = std::format("[waits] {}: per frame {:.1f} ms, working {:.1f}, no core free {:.1f}, waiting {:.1f}:",
++                                   waits->name, wall / frames, cpu / frames, queued / frames, waited / frames);
++    for (size_t i = 0; i < sites.size() && i < 5; ++i) {
++      const Site& site = sites[i];
++      text += std::format(" | {:.2f} ms x{:.1f} (max {:.1f}) on {:08X} from", site.us / 1000.0 / frames,
++                          double(site.count) / frames, site.longest / 1000.0, site.object);
++      for (const u32 caller : site.callers) {
++        text += std::format(" {:08X}", caller);
++      }
++    }
++    REXKRNL_INFO("{}", text);
++  }
++}
++
++}  // namespace rex::kernel
 diff --git a/src/kernel/xam/xam_forwards.cpp b/src/kernel/xam/xam_forwards.cpp
 index a698da5..0d16323 100644
 --- a/src/kernel/xam/xam_forwards.cpp
@@ -7602,6 +8829,216 @@ index e044c21..a2fca6f 100644
  REX_EXPORT_STUB(__imp__XamMoveFile);
  REX_EXPORT_STUB(__imp__XamNetworkStatusAddAddress);
  REX_EXPORT_STUB(__imp__XamNetworkStatusGetInformation);
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+index 27c3401..7c4d353 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+@@ -363,7 +363,7 @@ u32 KeDelayExecutionThread_entry(u32 processor_mode, u32 alertable, MappedU64 in
+ u32 NtYieldExecution_entry() {
+   KernelThread::CheckStop();
+   KernelThread::WriteKernelTime();
+-  rex::platform::MaybeYield();
++  rex::platform::YieldInLoop();
+   return X_STATUS_SUCCESS;
+ }
+ 
+diff --git a/src/kernel/xma/context.cpp b/src/kernel/xma/context.cpp
+index bc641a1..5bc7688 100644
+--- a/src/kernel/xma/context.cpp
++++ b/src/kernel/xma/context.cpp
+@@ -16,6 +16,8 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
++#include <mutex>
++#include <vector>
+ 
+ #include "kernel/xma/context.h"
+ #include "kernel/xma/decoder.h"
+@@ -35,6 +37,47 @@ extern "C" {
+ 
+ namespace rex::kernel {
+ 
++namespace {
++
++// Decoders that are set up and not in use. A title starts many short sounds, and each used to set up a
++// decoder (tables for six transforms): a quarter of the audio thread's work in some of them.
++struct SpareDecoder {
++  AVCodecContext* context;
++  int sample_rate;
++  int channels;
++};
++constexpr size_t kMaxSpareDecoders = 32;
++std::mutex g_spare_decoders_lock;
++std::vector<SpareDecoder> g_spare_decoders;
++
++// Returns nullptr if there is none.
++AVCodecContext* TakeSpareDecoder(int sample_rate, int channels) {
++  std::lock_guard<std::mutex> lock(g_spare_decoders_lock);
++  for (size_t i = g_spare_decoders.size(); i--;) {
++    if (g_spare_decoders[i].sample_rate == sample_rate && g_spare_decoders[i].channels == channels) {
++      AVCodecContext* context = g_spare_decoders[i].context;
++      g_spare_decoders.erase(g_spare_decoders.begin() + static_cast<std::ptrdiff_t>(i));
++      return context;
++    }
++  }
++  return nullptr;
++}
++
++void KeepSpareDecoder(AVCodecContext* context, int sample_rate, int channels) {
++  AVCodecContext* dropped = nullptr;
++  {
++    std::lock_guard<std::mutex> lock(g_spare_decoders_lock);
++    if (g_spare_decoders.size() >= kMaxSpareDecoders) {
++      dropped = g_spare_decoders.front().context;
++      g_spare_decoders.erase(g_spare_decoders.begin());
++    }
++    g_spare_decoders.push_back({context, sample_rate, channels});
++  }
++  avcodec_free_context(&dropped);
++}
++
++}  // namespace
++
+ const u32 XMAContext::kBitsPerPacketHeader;
+ const u32 XMAContext::kOutputMaxSizeBytes;
+ 
+@@ -102,7 +145,7 @@ bool XMAContext::Work() {
+   memory::RingBuffer output_rb = PrepareOutputRingBuffer(&data);
+ 
+   if (data.IsConsumeOnlyContext()) {
+-    if (current_frame_remaining_subframes_ == 0) {
++    if (current_frame_remaining_subframes_ == 0 && !FlushCarry(data)) {
+       return true;
+     }
+     Consume(&output_rb, &data);
+@@ -125,7 +168,8 @@ bool XMAContext::Work() {
+     Decode(&data);
+     wrote_any |= (Consume(&output_rb, &data) > 0);
+ 
+-    if ((!data.IsAnyInputBufferValid() && current_frame_remaining_subframes_ == 0) ||
++    if ((!data.IsAnyInputBufferValid() && current_frame_remaining_subframes_ == 0 &&
++         !FlushCarry(data)) ||
+         data.error_status == 4) {
+       break;
+     }
+@@ -185,6 +229,8 @@ void XMAContext::ResetDecoderState() {
+   decoded_frame_.fill(0);
+   carry_frame_.fill(0);
+   carry_valid_ = false;
++  is_stream_ = false;
++  carry_flushed_ = false;
+   pending_output_limit_ = 0;
+   pending_start_skip_ = 0;
+   current_frame_remaining_subframes_ = 0;
+@@ -461,7 +507,25 @@ int XMAContext::PrepareDecoder(int sample_rate, bool is_two_channel) {
+       av_context_->channels != static_cast<int>(channels)) {
+     REXAPU_DEV("XMAContext {}: Codec reinit, rate {} to {}, channels {} to {}", GetID(),
+                av_context_->sample_rate, sample_rate, av_context_->channels, channels);
+-    avcodec_free_context(&av_context_);
++    if (opened_sample_rate_ != sample_rate || opened_channels_ != static_cast<int>(channels)) {
++      if (opened_sample_rate_) {
++        KeepSpareDecoder(av_context_, opened_sample_rate_, opened_channels_);
++      } else {
++        avcodec_free_context(&av_context_);
++      }
++      opened_sample_rate_ = opened_channels_ = 0;
++      av_context_ = TakeSpareDecoder(sample_rate, static_cast<int>(channels));
++      if (av_context_) {
++        opened_sample_rate_ = sample_rate;
++        opened_channels_ = static_cast<int>(channels);
++      }
++    }
++    if (opened_sample_rate_) {  // As new, without the setup.
++      av_context_->sample_rate = sample_rate;
++      av_context_->channels = static_cast<int>(channels);
++      avcodec_flush_buffers(av_context_);
++      return 1;
++    }
+     av_context_ = avcodec_alloc_context3(av_codec_);
+ 
+     av_context_->sample_rate = sample_rate;
+@@ -471,6 +535,8 @@ int XMAContext::PrepareDecoder(int sample_rate, bool is_two_channel) {
+     if (avcodec_open2(av_context_, av_codec_, nullptr) < 0) {
+       REXAPU_FAIL(-1, "XMAContext: Failed to reopen FFmpeg context");
+     }
++    opened_sample_rate_ = sample_rate;
++    opened_channels_ = static_cast<int>(channels);
+     return 1;
+   }
+   return 0;
+@@ -508,12 +574,38 @@ bool XMAContext::DecodePacket(AVCodecContext* av_context, const AVPacket* av_pac
+   return true;
+ }
+ 
++bool XMAContext::FlushCarry(const XMA_CONTEXT_DATA& data) {
++  // A frame is only complete with the head of the next one. The last has none, and without it a
++  // sound of a tenth of a second would lose a sixth of its length.
++  const u8 subframes = static_cast<u8>(4 << data.is_stereo);
++  if (!carry_valid_ || is_stream_ || data.loop_count ||
++      remaining_subframe_blocks_in_output_buffer_ <
++          static_cast<i32>(subframes) + static_cast<i32>(data.output_buffer_padding)) {
++    return false;
++  }
++  const size_t pad_bytes = kDecoderStartPadding * kBytesPerSample << data.is_stereo;
++  const size_t carry_bytes = (kBytesPerFrameChannel << data.is_stereo) - pad_bytes;
++  std::memcpy(raw_frame_.data(), carry_frame_.data(), carry_bytes);
++  std::memset(raw_frame_.data() + carry_bytes, 0, pad_bytes);
++  current_frame_remaining_subframes_ = subframes;
++  loop_frame_output_limit_ = pending_output_limit_;
++  current_frame_remaining_subframes_ -=
++      std::min(pending_start_skip_, current_frame_remaining_subframes_);
++  carry_valid_ = false;
++  carry_flushed_ = true;
++  return current_frame_remaining_subframes_ != 0;
++}
++
+ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
+   REX_PROFILE_SCOPE("apu");
+ 
+   if (!data->IsAnyInputBufferValid()) {
+     return;
+   }
++  if (carry_flushed_ || (data->input_buffer_0_valid && data->input_buffer_1_valid)) {
++    carry_flushed_ = false;
++    is_stream_ = true;
++  }
+ 
+   if (current_frame_remaining_subframes_ > 0) {
+     return;
+diff --git a/src/kernel/xma/context.h b/src/kernel/xma/context.h
+index 9072812..e7b94c2 100644
+--- a/src/kernel/xma/context.h
++++ b/src/kernel/xma/context.h
+@@ -254,6 +254,8 @@ class XMAContext {
+    * @param data The context data.
+    */
+   void Decode(XMA_CONTEXT_DATA* data);
++  /** Completes the last frame of a sound with silence. Returns whether there is one to consume. */
++  bool FlushCarry(const XMA_CONTEXT_DATA& data);
+   u8 Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data);
+   void UpdateLoopStatus(XMA_CONTEXT_DATA* data);
+   void ClearLocked(XMA_CONTEXT_DATA* data);
+@@ -293,6 +295,9 @@ class XMAContext {
+   AVPacket* av_packet_ = nullptr;
+   AVCodec* av_codec_ = nullptr;
+   AVCodecContext* av_context_ = nullptr;
++  /** The format that av_context_ was set up for. 0 if it is not. */
++  int opened_sample_rate_ = 0;
++  int opened_channels_ = 0;
+   AVFrame* av_frame_ = nullptr;
+ 
+   /** Holds two packets of data for split frame handling. */
+@@ -313,6 +318,9 @@ class XMAContext {
+   bool loop_start_skip_pending_ = false;
+ 
+   bool carry_valid_ = false;
++  /** Whether input followed other input, which then can't be the end when there is none. */
++  bool is_stream_ = false;
++  bool carry_flushed_ = false;
+   /**
+    * Pending limit and skip belong to the frame being assembled,
+    * so they apply one decode after the frame they belong to.
 diff --git a/src/ui/prompt.cpp b/src/ui/prompt.cpp
 index 079513a..70189ac 100644
 --- a/src/ui/prompt.cpp

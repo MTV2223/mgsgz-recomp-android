@@ -83,7 +83,7 @@ public class BuildService extends Service {
   }
 
   private static File folder(Context context) {
-    return new File(context.getFilesDir(), "game/" + Logs.version(context));
+    return new File(context.getFilesDir(), "game/" + Logs.build(context));
   }
 
   static File log(Context context) {
@@ -155,6 +155,7 @@ public class BuildService extends Service {
       }
       ours = true;
       Options.of(this).edit().putString(Options.PARTIAL, copy.toString()).commit();
+      Art.fromDisc(this);  // the copy does not have it
       DiscTrimmer made = new DiscTrimmer(image.getChannel(), Game.of(this).trim);
       MAIN.post(() -> trimmer = made);
       StructStatVfs room = Os.fstatvfs(to.getFileDescriptor());

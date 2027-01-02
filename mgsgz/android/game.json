@@ -1,8 +1,20 @@
 {
-  "id": "mgsgz", "title": "Ground Zeroes", "gyro": true, "frame_limit": true, "background": "terrain", "disc_number": 1,
+  "id": "mgsgz", "title": "Ground Zeroes", "gyro": true, "frame_limit": true, "draw_distance": true, "skip_logos": false, "background": "terrain", "disc_number": 1,
   "disc": "Supported: Metal Gear Solid V: Ground Zeroes for Xbox 360 (USA, Europe), title 4B4E085C, version 0.0.0.15.",
   "trim": {"needed": ["default.xex", "texture.qar", "as"], "leave_out": ["$systemupdate"]},
+  "art": {"disc": "METAL GEAR SOLID V: GROUND ZEROES", "width": 1920, "height": 1080, "icon": [0, 90, 780], "focus": [380, 540, 1000], "fade": [84, 104]},
   "news": [
+    {"version": "0.36", "changes": [
+      "A new renderer, Fox-Vulkan, draws the game with the phone's own GPU instead of emulating the Xbox's. On a Retroid Pocket 6 it runs at 50 to 60 FPS, before it was 30",
+      "The first start takes a few minutes longer, once: the app translates the game's graphics programs for your device",
+      "Frame rate in the Back menu: 30, 40 or 60 FPS. A lower one keeps the device cooler",
+      "Draw distance in the Back menu",
+      "Game art on this screen, taken from your disc, and an icon with it for your home screen",
+      "News on this screen, and a note when a new version is out",
+      "Gyro aiming no longer moves the iDroid's menus, and its sensitivity goes down to 25%",
+      "The game stops when the screen is locked or the app is closed",
+      "Renderer on the start screen goes back to the old one. The app does that itself if the new one doesn't start"
+    ]},
     {"version": "0.14", "changes": [
       "First public test version",
       "Steady 30 FPS at 720p. Switch the limit off in the Back menu to let the game run as fast as it can",

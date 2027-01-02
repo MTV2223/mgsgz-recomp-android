@@ -6,7 +6,7 @@
 import json, os, re, shutil, subprocess, sys
 from pathlib import Path
 P = Path(sys.argv[1]).resolve(); G = json.loads((P / 'android/game.json').read_text())['id']; B = P / 'out/build/android-arm64'
-SDK = Path('/home/claude/refs/rexglue-sdk/out/install/android-arm64')
+SDK = Path('/home/claude/refs/rexglue-sdk/out/install/android-arm64').resolve()
 NDK = Path('/home/claude/android/sdk/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64')
 SYS = NDK / 'sysroot'; RES = Path(sys.argv[3]) if len(sys.argv) > 3 else next((NDK / 'lib/clang').iterdir())
 K = Path(sys.argv[2]); shutil.rmtree(K, ignore_errors=True); K.mkdir(parents=True)
@@ -33,6 +33,7 @@ for w in link[link.index(f'Release/lib{G}.so') + 1:]:
     if f'{G}_recompiled.dir' in w: continue
     if w.endswith('.o') or w.endswith('.a'):
         src = Path(w) if w.startswith('/') else B / w
+        assert not (K / 'lib' / src.name).exists(), w
         put(src, K / 'lib' / src.name); order.append(('APP:' if src.name != 'rexglue_host_alloc_stub.cpp.o' and src.suffix == '.o' or 'adreno' in w or '/' not in w else '') + 'lib/' + src.name)
         subprocess.run([str(NDK / 'bin/llvm-strip'), '-g', str(K / 'lib' / src.name)], check=True)
     elif w.endswith('.so'): order.append('SO:' + Path(w).name)

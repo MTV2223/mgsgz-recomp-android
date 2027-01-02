@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Makes the public app: no game code, it builds the game on the device from the player's disc.
 
-    python3 make_app.py <game folder> <kit.zip> <zig for aarch64> <out.apk>
+    python3 make_app.py <game folder> <kit.zip> <zig for aarch64> <out.apk> [libfoxshade.so libdxcompiler.so]
+
+Without signing/release.keystore the APK is not signed.
 """
 import json, re, shutil, subprocess, sys, zipfile
 from pathlib import Path
@@ -25,11 +27,18 @@ with zipfile.ZipFile(R / f'{G}_android.apk') as z:
     (W / 'x/classes.dex').write_bytes(z.read('classes.dex'))
     for n in z.namelist():
         if n.startswith('lib/') and f'/lib{G}' not in n and not n.endswith('xenos-null.so'): (lib / Path(n).name).write_bytes(z.read(n))
+for f in sys.argv[5:]: shutil.copy(f, lib / Path(f).name)  # the shader translator of the native renderer
 shutil.copy(REX, lib / 'librexglue.so'); shutil.copy(zig, lib / 'libzig.so')
 for f in lib.iterdir():
     if f.name != 'libzig.so': run(NDK / 'llvm-strip', '--strip-unneeded', f)
 subprocess.run(['zip', '-qr9', str(W / 'u.apk'), 'classes.dex', 'lib'], cwd=W / 'x', check=True)
 run(BT / 'zipalign', '-f', '-p', '4', W / 'u.apk', W / 'a.apk')
-run(BT / 'apksigner', 'sign', '--ks', P / 'signing/release.keystore', '--ks-pass', f"file:{P / 'signing/release-password.txt'}", '--ks-key-alias', 'mgs2', '--out', out, W / 'a.apk')
-with zipfile.ZipFile(out) as z: assert not [n for n in z.namelist() if f'lib{G}' in n]
+KEY = P / 'signing/release.keystore'
+if KEY.exists(): run(BT / 'apksigner', 'sign', '--ks', KEY, '--ks-pass', f"file:{P / 'signing/release-password.txt'}", '--ks-key-alias', 'mgs2', '--out', out, W / 'a.apk')
+else: shutil.copy(W / 'a.apk', out); print('not signed')
+# Nothing of the game may be in it: no program, no compiled code, no shaders.
+with zipfile.ZipFile(out) as z:
+    bad = [n for n in z.namelist() if f'lib{G}' in n or re.search(r'\.(xex|spv|bin|qar|fpk|cpp)$|spirv|shader_cache', n)]
+    with zipfile.ZipFile(z.open('assets/kit.zip')) as k: bad += [n for n in k.namelist() if 'generated/' in n or '_recomp.' in n or re.search(r'\.(xex|spv|bin|qar|fpk)$', n)]
+    assert not bad, bad
 print(out, version, out.stat().st_size >> 20, 'MB')

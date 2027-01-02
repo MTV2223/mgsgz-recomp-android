@@ -19,4 +19,7 @@ void FavorCommandThread();
  */
 void IdleWait();
 
+/** Call at the end of each of the game's frames: compares ways to place the renderer's threads. */
+void FrameEnded();
+
 }  // namespace threads

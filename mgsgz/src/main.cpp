@@ -14,6 +14,7 @@
 
 #include "generated/mgsgz/mgsgz_init.h"
 #include "blackbox.h"
+#include "fox.h"
 #include "perf.h"
 #include "prompts.h"
 #include "threads.h"
@@ -159,7 +160,7 @@ class MgsGzApp : public rex::app::TitleApp {
   rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime&) override {
     // The SDK has put its signal handlers in by now, and no game code ran yet.
     if (const char* folder = std::getenv("MGS2_BLACKBOX_DIR")) {
-      blackbox::Install(folder);
+      blackbox::Install(folder, std::getenv("MGS2_BLACKBOX_WATCH") != nullptr);
     }
     threads::FavorCommandThread();
     return rex::Ok();
@@ -188,6 +189,9 @@ static int MgsGzMain(MgsGzApp& app, const rex::CLIArgList& args) {
 #if REX_PLATFORM_ANDROID
   OpenChosenDriver();
 #endif
+  if (const char* data = std::getenv("XDG_DATA_HOME"); data && fox::Requested()) {
+    fox::Prepare(data);
+  }
   const bool started = static_cast<bool>(app.Init(args));
 #if REX_PLATFORM_ANDROID
   if (started) {

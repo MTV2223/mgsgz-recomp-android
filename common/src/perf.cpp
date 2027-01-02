@@ -507,6 +507,10 @@ void Record(std::filesystem::path folder, bool sample, std::string note) {
 
 }  // namespace
 
+int Fps() {
+  return static_cast<int>(Frames().fps + 0.5);
+}
+
 void ShowFps(bool show) {
   g_show_fps = show;
 }

@@ -8,6 +8,17 @@ hook_sources = ["src"]
 [entrypoint]
 file_path = "../input/default.xex"
 out_directory_path = "generated/mgsgz"
+skip_lr = true
+skip_msr = true
+ctr_as_local = true
+xer_as_local = true
+reserved_as_local = true
+cr_as_local = true
+non_argument_as_local = true
+setjmp_address = 0x83311FB0
+longjmp_address = 0x83311C90
+non_volatile_as_local = true
+forward_stack_stores = true
 
 # The fast version wraps around below 2^-127: a sound faded out became 10^23 times too loud.
 [entrypoint.vector_math]

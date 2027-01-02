@@ -10,6 +10,9 @@ namespace game_pause {
 namespace {
 std::atomic<bool> g_paused{false};
 std::atomic<int> g_frame_limit{0};
+std::atomic<int> g_draw_distance{0};
+std::atomic<int> g_shading{0};
+std::atomic<bool> g_gpu_test{false};
 std::mutex g_lock;
 std::condition_variable g_changed;
 }  // namespace
@@ -34,6 +37,18 @@ int FrameLimit() {
   return g_frame_limit.load(std::memory_order_relaxed);
 }
 
+int DrawDistance() {
+  return g_draw_distance.load(std::memory_order_relaxed);
+}
+
+int Shading() {
+  return g_shading.load(std::memory_order_relaxed);
+}
+
+bool TakeGpuTest() {
+  return g_gpu_test.load(std::memory_order_relaxed) && g_gpu_test.exchange(false);
+}
+
 }  // namespace game_pause
 
 #if REX_PLATFORM_ANDROID
@@ -47,9 +62,24 @@ extern "C" JNIEXPORT void JNICALL Java_com_mgshd_recomp_GameActivity_nativeFrame
     JNIEnv*, jclass, jint fps) {
   game_pause::g_frame_limit = fps;
 }
+extern "C" JNIEXPORT void JNICALL Java_com_mgshd_recomp_GameActivity_nativeDrawDistance(
+    JNIEnv*, jclass, jint level) {
+  game_pause::g_draw_distance = level;
+}
+extern "C" JNIEXPORT void JNICALL Java_com_mgshd_recomp_GameActivity_nativeShading(
+    JNIEnv*, jclass, jint level) {
+  game_pause::g_shading = level;
+}
+extern "C" JNIEXPORT void JNICALL Java_com_mgshd_recomp_GameActivity_nativeGpuTest(
+    JNIEnv*, jclass) {
+  game_pause::g_gpu_test = true;
+}
 extern "C" JNIEXPORT void JNICALL Java_com_mgshd_recomp_GameActivity_nativeShowFps(
     JNIEnv*, jclass, jboolean show) {
   perf::ShowFps(show);
+}
+extern "C" JNIEXPORT jint JNICALL Java_com_mgshd_recomp_GameActivity_nativeFps(JNIEnv*, jclass) {
+  return perf::Fps();
 }
 #endif
 

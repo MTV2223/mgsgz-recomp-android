@@ -1,15 +1,21 @@
 package com.mgshd.recomp;
 
+import android.app.KeyguardManager;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.hardware.input.InputManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.Process;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
+import android.view.Display;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -37,13 +43,17 @@ public class GameActivity extends ReXActivity {
     if (Game.of(this).gyro) {
       gyro = new GyroAim(this);
     }
-    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    boolean native3d = Options.fox(this) && FoxShaders.prepare(this) && FoxShaders.mayStart(this);
     try {
       Os.setenv("MGS2_SINGLE_PASS", Options.fastGraphics(this) ? "1" : "0", true);
       Os.setenv("MGS2_COLORS", Look.colors(), true);
+      Os.setenv("FOX_RENDERER", native3d ? "1" : "0", true);
       Os.setenv("MGS2_FPS", Options.fps(this) ? "1" : "0", true);
       if (Options.record(this) > 0) {
         Os.setenv("MGS2_BLACKBOX_DIR", new File(getFilesDir(), "blackbox").getAbsolutePath(), true);
+      }
+      if (Options.record(this) > 1) {
+        Os.setenv("MGS2_BLACKBOX_WATCH", "1", true);  // slows the game down
       }
       Os.setenv("MGS2_PERF", Options.record(this) > 0 ? "1" : "0", true);
     } catch (ErrnoException e) {
@@ -73,6 +83,19 @@ public class GameActivity extends ReXActivity {
     }
     super.onCreate(state);
     fillScreen();
+    if (native3d && mLayout != null) {
+      mLayout.post(fpsUpdate);
+    }
+    IntentFilter screen = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+    screen.addAction(Intent.ACTION_SCREEN_ON);
+    screen.addAction(Intent.ACTION_USER_PRESENT);
+    registerReceiver(new BroadcastReceiver() {
+      @Override
+      public void onReceive(Context context, Intent intent) {
+        checkScreen();
+      }
+    }, screen);
+    watch.post(screenCheck);
   }
 
   private final Runnable hideBars = () -> {
@@ -146,12 +169,43 @@ public class GameActivity extends ReXActivity {
   }
 
   private PauseView menu;
-  private boolean inBackground, covered, showFps;
+  private boolean inBackground, covered, locked, showFps;
+
+  /**
+   * With the screen locked, Android can still say that the app is in front again (it did on a Retroid
+   * Pocket 6), and the game went on unseen, with the fans off. So the screen itself is asked, also now
+   * and then, in case a message about it does not come.
+   */
+  private void checkScreen() {
+    Display display = getDisplay();
+    boolean now = !getSystemService(PowerManager.class).isInteractive()
+        || getSystemService(KeyguardManager.class).isKeyguardLocked()
+        || display != null && display.getState() == Display.STATE_OFF;
+    if (now != locked) {
+      locked = now;
+      updatePause();
+    }
+  }
+
+  private final Handler watch = new Handler(Looper.getMainLooper());
+  private final Runnable screenCheck = new Runnable() {
+    @Override
+    public void run() {
+      checkScreen();
+      watch.postDelayed(this, 2000);
+    }
+  };
   /** Null for a game that does not use it. */
   private GyroAim gyro;
 
+  private static native void nativeDrawDistance(int level);
+  private static native void nativeShading(int level);
+  private static native void nativeGpuTest();
+
   private static native void nativeSetPaused(boolean paused);
   private static native void nativeShowFps(boolean show);
+  private static native int nativeFps();
+  private static native int nativeShadersLeft();
   private static native boolean nativeIsPromptShown();
   private static native void nativeFrameLimit(int fps);
   private static native void nativeStealthPad(boolean on);
@@ -159,6 +213,46 @@ public class GameActivity extends ReXActivity {
       int rightStick);
 
   private TouchPad touchPad;
+  private TextView fpsView;
+  private boolean preparingGraphics;
+
+  /** The native renderer does not draw the engine's own counter, so this one stands in for it. */
+  private final Runnable fpsUpdate = new Runnable() {
+    @Override
+    public void run() {
+      if (mLayout == null || isFinishing()) {
+        return;
+      }
+      if (fpsView == null) {
+        fpsView = new TextView(GameActivity.this);
+        fpsView.setTextColor(0xffffffff);
+        fpsView.setBackgroundColor(0x73000000);
+        fpsView.setTextSize(16);
+        fpsView.setPadding(16, 4, 16, 4);
+        android.widget.RelativeLayout.LayoutParams place =
+            new android.widget.RelativeLayout.LayoutParams(-2, -2);
+        place.addRule(android.widget.RelativeLayout.CENTER_HORIZONTAL);
+        place.topMargin = 8;
+        mLayout.addView(fpsView, place);
+      }
+      int fps = -1, left = 0;
+      try {
+        fps = nativeFps();
+        left = nativeShadersLeft();
+      } catch (UnsatisfiedLinkError e) {
+        // The game is not loaded yet.
+      }
+      if (fps > 0) {
+        FoxShaders.started(GameActivity.this);
+      }
+      // Hundreds on the first start, a handful when the game brings new ones later.
+      boolean preparing = left > 15 || preparingGraphics && left > 0;
+      preparingGraphics = preparing;
+      fpsView.setVisibility(preparing || showFps && fps >= 0 ? View.VISIBLE : View.GONE);
+      fpsView.setText(preparing ? "Preparing the graphics, only this once: " + left + " left" : fps + " FPS");
+      fpsView.postDelayed(this, 500);
+    }
+  };
 
   private final InputManager.InputDeviceListener gamepads = new InputManager.InputDeviceListener() {
     @Override
@@ -226,16 +320,29 @@ public class GameActivity extends ReXActivity {
   /** The game stands still while the menu is open or the app is not on the screen. */
   private void updatePause() {
     updateTouch();
+    boolean paused = menu != null || inBackground || covered || locked;
     if (gyro != null) {
-      gyro.update(menu == null && !inBackground);
+      gyro.update(!paused);
+    }
+    // While the game stands still the device may turn its screen off as it does elsewhere.
+    if (paused) {
+      getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    } else {
+      getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
     try {
-      nativeSetPaused(menu != null || inBackground || covered);
+      nativeSetPaused(paused);
       if (Game.of(this).stealthPad) {
         nativeStealthPad(inGame().getBoolean("stealth_pad", false));
       }
+      if (Game.of(this).drawDistance) {
+        nativeDrawDistance(drawDistance());
+      }
+      if (Game.of(this).shading) {
+        nativeShading(shading());
+      }
       if (Game.of(this).frameLimit) {
-        nativeFrameLimit(inGame().getBoolean("frame_limit", true) ? 30 : 0);
+        nativeFrameLimit(inGame().getInt("frame_rate", 60));
       }
     } catch (UnsatisfiedLinkError e) {
       Log.w("MGS2", "The game is not loaded yet");
@@ -281,13 +388,42 @@ public class GameActivity extends ReXActivity {
       });
     }
     if (Game.of(this).frameLimit) {
-      TextView limit = menu.addRow("Steady 30 FPS", null);
-      limit.setText(inGame().getBoolean("frame_limit", true) ? "On" : "Off");
+      TextView limit = menu.addRow("Frame rate", null);
+      limit.setText(rateName(inGame().getInt("frame_rate", 60)));
       ((View) limit.getParent()).setOnClickListener(row -> {
-        boolean on = !inGame().getBoolean("frame_limit", true);
-        inGame().edit().putBoolean("frame_limit", on).apply();
-        nativeFrameLimit(on ? 30 : 0);
-        limit.setText(on ? "On" : "Off");
+        int rate = inGame().getInt("frame_rate", 60);
+        rate = rate == 30 ? 40 : rate == 40 ? 60 : 30;
+        inGame().edit().putInt("frame_rate", rate).apply();
+        nativeFrameLimit(rate);
+        limit.setText(rateName(rate));
+      });
+    }
+    if (Game.of(this).drawDistance) {
+      TextView distance = menu.addRow("Draw distance", null);
+      distance.setText(DISTANCES[drawDistance()]);
+      ((View) distance.getParent()).setOnClickListener(row -> {
+        int next = (drawDistance() + 1) % DISTANCES.length;
+        inGame().edit().putInt("draw_distance", next).apply();
+        nativeDrawDistance(next);
+        distance.setText(DISTANCES[next]);
+      });
+    }
+    if (Game.of(this).shading) {
+      TextView quality = menu.addRow("Shading", null);
+      quality.setText(SHADINGS[shading()]);
+      ((View) quality.getParent()).setOnClickListener(row -> {
+        int next = (shading() + 1) % SHADINGS.length;
+        inGame().edit().putInt("shading", next).apply();
+        nativeShading(next);
+        quality.setText(SHADINGS[next]);
+      });
+    }
+    if (Game.of(this).gpuTest) {
+      TextView test = menu.addRow("GPU test (20 s)", null);
+      test.setText("Start");
+      ((View) test.getParent()).setOnClickListener(row -> {
+        nativeGpuTest();
+        test.setText("Runs when you continue");
       });
     }
     TextView touch = menu.addRow("Touch controls", null);
@@ -302,6 +438,22 @@ public class GameActivity extends ReXActivity {
     updatePause();
   }
 
+  private static final String[] DISTANCES = {"Original", "Further", "Far, slower", "Furthest, slowest"};
+
+  private int drawDistance() {
+    return Math.floorMod(inGame().getInt("draw_distance", 0), DISTANCES.length);
+  }
+
+  private static final String[] SHADINGS = {"Full", "Faster, softer", "Fastest, softest"};
+
+  private int shading() {
+    return Math.floorMod(inGame().getInt("shading", 0), SHADINGS.length);
+  }
+
+  private static String rateName(int rate) {
+    return (rate == 0 ? 60 : rate) + " FPS";
+  }
+
   private void closeMenu() {
     if (menu == null) {
       return;
@@ -309,12 +461,15 @@ public class GameActivity extends ReXActivity {
     mLayout.removeView(menu);
     menu = null;
     if (mSurface != null) {
+      // After a gamepad's buttons Android would draw a frame around what has the focus.
+      mSurface.setDefaultFocusHighlightEnabled(false);
       mSurface.requestFocus();
     }
     updatePause();
   }
 
   private void quit() {
+    FoxShaders.started(this);
     startActivity(new Intent(this, LauncherActivity.class)
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP));
     finishAndRemoveTask();
@@ -397,6 +552,18 @@ public class GameActivity extends ReXActivity {
     inBackground = false;
     getSystemService(InputManager.class).registerInputDeviceListener(gamepads, null);
     updatePause();
+  }
+
+  /**
+   * However the game is closed (from the recent apps, by the system, by another launcher), its process
+   * ends here. Only "Quit game" did that before. SDL asks the game to end instead, which it does not do
+   * by itself: it went on unseen and made the device hot.
+   */
+  @Override
+  protected void onDestroy() {
+    FoxShaders.started(this);
+    Process.killProcess(Process.myPid());
+    super.onDestroy();  // (not reached)
   }
 
   @Override

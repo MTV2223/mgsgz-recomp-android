@@ -6,3 +6,10 @@ input/
 generated/
 out/
 mgs-hd-programs/
+shade/ship/
+out/
+generated/
+signing/
+*.apk
+*.iso
+*.xex

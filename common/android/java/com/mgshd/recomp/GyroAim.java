@@ -11,9 +11,11 @@ import android.os.HandlerThread;
 import android.view.Surface;
 import android.view.WindowManager;
 
+import java.util.Arrays;
+
 /** Turns the movement of the device into aiming. The game takes it while it aims in first person. */
 final class GyroAim implements SensorEventListener {
-  static final int[] SENSITIVITY = {50, 75, 100, 150, 200, 300};
+  static final int[] SENSITIVITY = {25, 50, 75, 100, 150, 200, 300};
   /** Below this, in radians a second, a hand that holds still would make the view drift. */
   private static final float STEADY = 0.035f;
 
@@ -39,7 +41,10 @@ final class GyroAim implements SensorEventListener {
     windows = context.getSystemService(WindowManager.class);
     saved = context.getSharedPreferences("in_game", Context.MODE_PRIVATE);
     on = saved.getBoolean("gyro", false);
-    sensitivity = Math.floorMod(saved.getInt("gyro_sensitivity", 2), SENSITIVITY.length);
+    // Older versions saved the place in a list that began with 50.
+    int percent = saved.getInt("gyro_percent", SENSITIVITY[
+        1 + Math.floorMod(saved.getInt("gyro_sensitivity", 2), SENSITIVITY.length - 1)]);
+    sensitivity = Math.max(0, Arrays.binarySearch(SENSITIVITY, percent));
   }
 
   boolean isAvailable() {
@@ -61,7 +66,7 @@ final class GyroAim implements SensorEventListener {
 
   void nextSensitivity() {
     sensitivity = (sensitivity + 1) % SENSITIVITY.length;
-    saved.edit().putInt("gyro_sensitivity", sensitivity).apply();
+    saved.edit().putInt("gyro_percent", SENSITIVITY[sensitivity]).apply();
   }
 
   /** Listens while the game runs, and not while it is paused. */

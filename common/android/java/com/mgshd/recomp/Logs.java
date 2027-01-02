@@ -38,14 +38,18 @@ final class Logs {
         ZipOutputStream zip = new ZipOutputStream(out)) {
       StringBuilder about = new StringBuilder();
       about.append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append(", Android ")
-          .append(Build.VERSION.RELEASE).append(", ").append(Build.SOC_MODEL).append('\n');
+          .append(Build.VERSION.RELEASE).append(", ").append(Build.VERSION.SDK_INT >= 31 ? Build.SOC_MODEL : Build.HARDWARE).append('\n');
       Drivers.Driver driver = Drivers.selected(context);
       about.append("driver: ").append(driver == null ? "device" : driver.name).append('\n');
       about.append("recording: ").append(Options.RECORD_NAMES[Options.record(context)]).append('\n');
+      about.append("renderer: ").append(Options.fox(context) ? "fox" : "xenos").append('\n');
       about.append("new graphics path: ").append(Options.fastGraphics(context)).append('\n');
       about.append("app: ").append(version(context)).append('\n');
       addExits(context, zip, about);
       add(zip, "about.txt", about.toString().getBytes(StandardCharsets.UTF_8));
+      if (TitleArt.log(context).isFile()) {
+        add(zip, "title-art.log", Files.readAllBytes(TitleArt.log(context).toPath()));
+      }
       File build = BuildService.log(context);
       if (build.isFile()) {
         add(zip, "build.log", Files.readAllBytes(build.toPath()));
@@ -55,6 +59,12 @@ final class Logs {
         for (File box : boxes) {
           add(zip, box.getName(), Files.readAllBytes(box.toPath()));
         }
+      }
+      // What the native renderer wrote. Never its shaders: they are from the game.
+      File nativeFolder = new File(context.getExternalFilesDir(null), "native");
+      File plume = new File(nativeFolder, "logs/plume.txt");
+      if (plume.isFile()) {
+        add(zip, plume.getName(), Files.readAllBytes(plume.toPath()));
       }
       File[] logs = new File(context.getExternalFilesDir(null), Game.of(context).id + "/logs").listFiles();
       if (logs != null) {
@@ -69,6 +79,16 @@ final class Logs {
       }
     }
     return target;
+  }
+
+  /** Different for each build that players get, also if two have the same version. */
+  static String build(Context context) {
+    try {
+      return version(context) + "-"
+          + context.getPackageManager().getPackageInfo(context.getPackageName(), 0).getLongVersionCode();
+    } catch (Exception e) {
+      return version(context);
+    }
   }
 
   static String version(Context context) {
@@ -90,7 +110,7 @@ final class Logs {
           .append(' ').append(exit).append('\n');
       try (InputStream trace = exit.getTraceInputStream()) {
         if (trace != null) {
-          add(zip, "android-crash-" + index + ".pb", trace.readAllBytes());
+          add(zip, "android-crash-" + index + ".pb", Game.read(trace));
         }
       } catch (IOException e) {
         about.append("  no trace: ").append(e.getMessage()).append('\n');

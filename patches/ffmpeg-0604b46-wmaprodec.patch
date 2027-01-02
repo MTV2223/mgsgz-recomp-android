@@ -1,0 +1,42 @@
+diff --git a/libavcodec/wmaprodec.c b/libavcodec/wmaprodec.c
+index 704c0a4..5587fc5 100644
+--- a/libavcodec/wmaprodec.c
++++ b/libavcodec/wmaprodec.c
+@@ -2025,6 +2025,29 @@ static av_cold int xmaframes_decode_init(AVCodecContext* avctx)
+     return decode_init(s, avctx, 0);
+ }
+ 
++/**
++ *@brief Put the decoder back to how xmaframes_decode_init left it, so that it can decode another sound.
++ *@param avctx codec context
++ */
++static void xmaframes_flush(AVCodecContext *avctx)
++{
++    WMAProDecodeCtx *s = avctx->priv_data;
++    const int8_t nb_channels = s->nb_channels;
++    int i;
++
++    /* the packet, frame and subframe state; the tables before it do not change after the setup */
++    memset((uint8_t *)s + offsetof(WMAProDecodeCtx, pgb), 0,
++           offsetof(WMAProDecodeCtx, channel) - offsetof(WMAProDecodeCtx, pgb));
++    s->nb_channels = nb_channels;
++    s->packet_loss = 1;
++    for (i = 0; i < nb_channels; i++) {
++        memset(&s->channel[i], 0, sizeof(s->channel[i]));
++        s->channel[i].prev_block_len = s->samples_per_frame;
++    }
++    memset(s->frame_data, 0, sizeof(s->frame_data));
++    init_put_bits(&s->pb, s->frame_data, MAX_FRAMESIZE);
++}
++
+ static av_cold int xmaframes_decode_end(AVCodecContext* avctx)
+ {
+     WMAProDecodeCtx *s = avctx->priv_data;
+@@ -2152,6 +2175,7 @@ AVCodec ff_xmaframes_decoder = {
+     .init           = xmaframes_decode_init,
+     .close          = xmaframes_decode_end,
+     .decode         = xmaframes_decode_packet,
++    .flush          = xmaframes_flush,
+     .capabilities   = AV_CODEC_CAP_DR1,
+     .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP,
+     .sample_fmts    = (const enum AVSampleFormat[]) { AV_SAMPLE_FMT_FLTP,
